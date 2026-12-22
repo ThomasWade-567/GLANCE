@@ -1,0 +1,19 @@
+{
+  "marks": [
+    {
+      "at": 0.1,
+      "expect": "now: explorer.exe",
+      "within_s": 5
+    },
+    {
+      "at": 8.0,
+      "expect": "now: CalculatorApp.exe",
+      "within_s": 5
+    },
+    {
+      "at": 20.0,
+      "expect": "closed: CalculatorApp.exe",
+      "within_s": 5
+    }
+  ]
+}

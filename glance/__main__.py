@@ -1,0 +1,340 @@
+"""命令行入口：python -m glance
+（回放事件文件：python -m glance replay <file.jsonl>；测速度：python -m glance bench；
+  问正在运行的 Glance：python -m glance ask "现在在做什么"）
+
+持续截屏 → 找出变化区域 → 只对变化区域 OCR → 把新出现的文字等作为「事件」发出。
+截屏、变化检测、OCR 各在自己的线程里跑，见 pipeline.py。
+事件格式见 docs/events.md。事件交给插件处理：默认的内置插件 builtin:console
+打印到控制台，builtin:logfile 写进日志文件（和 v0.1 一样）。
+按 Ctrl+C 停止。
+"""
+
+import argparse
+import dataclasses
+import json
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+from . import __version__, backends, builtin_plugins, i18n, icons, ocr, perf, plugins, rules, selection, uia
+from .events import Emitter, LifecycleEvent
+from .eventlayer import EventLayer
+from .i18n import tr
+from .backends.mss_backend import monitors
+from .pipeline import MAX_FPS, Pipeline, RateControl
+from .windows import screen_scale
+
+POWERS = ("daily", "full")
+STATS_EVERY = 10.0  # 每隔这么多秒发一个 stats 事件
+
+
+def ocr_workers(config: dict) -> int:
+    """配置里的 "ocr_workers"：识别线程个数，默认 1。"""
+    n = config.get("ocr_workers", 1)
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+        raise ValueError(tr("glance-config.json 里的 ocr_workers 必须是 1 或更大的整数，现在是 {n!r}",
+                            "ocr_workers in glance-config.json must be a whole number of 1 or more, not {n!r}", n=n))
+    return n
+
+
+def power(config: dict, chosen: str | None = None) -> str:
+    """用多少电脑资源：daily（日常档，默认，少占显卡）/ full（满载档）。命令行 --power 优先于配置里的 "power"。"""
+    value = chosen or config.get("power", "daily")
+    if value not in POWERS:
+        raise ValueError(tr('glance-config.json 里的 power 只能是 "daily" 或 "full"，现在是 {v!r}',
+                            'power in glance-config.json must be "daily" or "full", not {v!r}', v=value))
+    return value
+
+
+def max_fps(config: dict, chosen: float | None = None) -> float:
+    """画面在动时每秒最多截几帧。命令行 --max-fps 优先于配置里的 "max_fps"。"""
+    n = chosen or config.get("max_fps", MAX_FPS)
+    if not isinstance(n, (int, float)) or isinstance(n, bool) or n <= 0:
+        raise ValueError(tr("glance-config.json 里的 max_fps 必须是大于 0 的数，现在是 {n!r}",
+                            "max_fps in glance-config.json must be a number above 0, not {n!r}", n=n))
+    return n
+
+
+def load_icons(config: dict, config_dir: Path, screen_list):
+    """读配置里启用的图标包。没启用返回 None（完全不做图标识别）。"""
+    dirs, names = icons.parse_config(config, config_dir)
+    packs = []
+    for name in names:
+        path = icons.find_pack(name, dirs)
+        if path is None:
+            print(tr("找不到图标包 {name}（在 {dirs} 里找过），已跳过", "Icon pack {name} not found (looked in {dirs}), skipped",
+                     name=name, dirs=tr("、", ", ").join(str(d) for d in dirs)))
+            continue
+        pack = icons.load_pack(path)
+        if not pack.icons:
+            print(tr("图标包 {name} 里没有 PNG 图片，已跳过", "Icon pack {name} has no PNG images, skipped", name=name))
+            continue
+        packs.append(pack)
+    if not packs:
+        return None
+    matcher = icons.IconMatcher(packs, screen_list, screen_scale)
+    print(tr("图标包：{names}（共 {n} 个图标）", "Icon packs: {names} ({n} icons)",
+             names=tr("、", ", ").join(p.name for p in packs), n=matcher.count))
+    return matcher
+
+
+def load_rules(config: dict, config_dir: Path):
+    """读配置里启用的规则包。没启用返回 None（不开规则线程）。写错的包打印原因后跳过。"""
+    dirs, names = rules.parse_config(config, config_dir)
+    packs = []
+    for name in names:
+        path = rules.find_pack(name, dirs)
+        if path is None:
+            print(tr("找不到规则包 {name}（在 {dirs} 里找过），已跳过", "Rule pack {name} not found (looked in {dirs}), skipped",
+                     name=name, dirs=tr("、", ", ").join(str(d) for d in dirs)))
+            continue
+        try:
+            pack, notes = rules.load_pack(path)
+        except rules.RuleError as e:
+            print(tr("规则包 {name} 有错，已跳过：{e}", "Rule pack {name} has an error, skipped: {e}", name=name, e=e))
+            continue
+        for note in notes:
+            print(note)
+        packs.append(pack)
+    if not packs:
+        return None
+    engine = rules.RuleEngine(packs)
+    print(tr("规则包：{names}（共 {n} 条规则）", "Rule packs: {names} ({n} rules)",
+             names=tr("、", ", ").join(p.name for p in packs), n=engine.count))
+    return engine
+
+
+def main() -> None:
+    if sys.argv[1:2] == ["mcp"]:  # glance mcp：给 Claude 等助手用的只读 MCP 服务器（stdio）。
+        from .mcp import main as mcp_main  # 放在最前面：标准输出只能有 MCP 消息，不能先打印别的
+
+        return mcp_main(sys.argv[2:])
+    try:
+        i18n.setup(selection.read_config())
+    except (ValueError, OSError) as e:  # 配置文件坏了：用默认语言，后面读配置时会再报具体错误
+        print(e)
+    if sys.argv[1:2] == ["replay"]:  # glance replay <file.jsonl>：不截屏，回放录下的事件
+        from .replay import main as replay_main
+
+        return replay_main(sys.argv[2:])
+    if sys.argv[1:2] in (["icon-capture"], ["icon-test"]):  # 图标包工具
+        from .icon_tools import main as icon_main
+
+        return icon_main(sys.argv[1:])
+    if sys.argv[1:2] in (["rule-capture"], ["rule-test"]):  # 规则包工具
+        from .rule_tools import main as rule_main
+
+        return rule_main(sys.argv[1:])
+    if sys.argv[1:2] == ["label-test"]:  # 用 builtin:labels 的标签给截图打分
+        from .labels import label_test
+
+        return label_test(sys.argv[2:])
+    if sys.argv[1:2] == ["object-test"]:  # 用 builtin:objects 的模型看截图
+        from .objects import object_test
+
+        return object_test(sys.argv[2:])
+    if sys.argv[1:2] == ["motion-test"]:  # 用录好的视频试 builtin:motion
+        from .motion import motion_test
+
+        return motion_test(sys.argv[2:])
+    if sys.argv[1:2] == ["ask"]:  # glance ask "问题"：问正在运行的 Glance 现在屏幕上是什么情况
+        from .ask import main as ask_main
+
+        return ask_main(sys.argv[2:])
+    if sys.argv[1:2] == ["perf"]:  # glance perf：汇总上次运行时 Glance 自己的占用
+        from .perf import main as perf_main
+
+        return perf_main(sys.argv[2:])
+    if sys.argv[1:2] == ["gui"]:  # glance gui：图形界面（主窗口 + 托盘）
+        from .gui import main as gui_main
+
+        return gui_main()
+    if sys.argv[1:2] == ["bench"]:  # glance bench：测一测本机每个环节有多快
+        from .bench import main as bench_main
+
+        return bench_main(sys.argv[2:])
+    parser = argparse.ArgumentParser(prog="glance", description=tr("屏幕文字变化记录器", "Screen text change recorder"))
+    parser.add_argument("--interval", type=float, default=None,
+                        help=tr("固定每隔多少秒截一次（不写 = 自适应：画面不动时每秒 2 帧，在动时最高 --max-fps）",
+                                "Capture every N seconds, fixed (default: adaptive, 2 fps while still, up to --max-fps while moving)"))
+    parser.add_argument("--max-fps", type=float, default=None, help=tr("画面在动时每秒最多截几帧，默认 {n:g}（配置里的 max_fps）", "Most frames per second while the screen moves, default {n:g} (max_fps in the config)", n=MAX_FPS))
+    parser.add_argument("--backend", choices=backends.CHOICES, default="auto",
+                        help=tr("截屏方式，默认 auto：黑名单模式 dxgi，白名单模式 wgc，用不了自动换 mss / printwindow",
+                                "Capture method, default auto: dxgi in deny mode, wgc in allow mode, falling back to mss / printwindow"))
+    parser.add_argument("--monitor", type=int, default=None, help=tr("看哪块显示器：0 = 所有显示器一起；1 = 主屏幕，2 = 第二块……不写 = 用选择界面里选的（默认 0）",
+                                                                            "Which monitor: 0 = all, 1 = main screen, 2 = second, ... Default: the one chosen in the picker (0)"))
+    parser.add_argument("--show-stats", action="store_true", help=tr("每 10 秒在控制台打印一行状态（CPU 占用、帧率、OCR 排队）",
+                                                                          "Print a status line every 10 seconds (CPU, frame rate, OCR queue)"))
+    parser.add_argument("--log-dir", default="logs", help=tr("记录文件夹，默认 logs", "Log folder, default logs"))
+    parser.add_argument("--power", choices=POWERS, default=None,
+                        help=tr("用多少电脑资源：daily = 日常档（默认），full = 满载档，认东西更勤、更占显卡",
+                                "How much of the PC to use: daily (default), or full = looks for objects more often, more GPU load"))
+    parser.add_argument("--pick", action="store_true", help=tr("重新选择要观察/屏蔽的窗口", "Choose again which windows to watch / hide"))
+    parser.add_argument("--gui-child", action="store_true", help=argparse.SUPPRESS)  # 由图形界面启动，见 gui.py
+    parser.add_argument("--hide-app", default="", help=argparse.SUPPRESS)  # 这次运行另外屏蔽一个程序（图形界面自己），不写进配置
+    args = parser.parse_args()
+    if args.interval is not None and args.interval <= 0 or args.max_fps is not None and args.max_fps <= 0:
+        parser.error(tr("--interval 和 --max-fps 都必须大于 0", "--interval and --max-fps must both be greater than 0"))
+
+    # 第一次运行（还没保存过选择）或加了 --pick 时，弹出选择窗口
+    sel = selection.load()
+    if sel is None or args.pick:
+        from .picker import pick
+
+        sel = pick(sel)
+        if sel is None:
+            print(tr("没有保存选择，已退出。", "Nothing was saved, exiting."))
+            return
+        selection.save(sel)
+        print(tr("选择已保存到 {path}", "Choice saved to {path}", path=selection.CONFIG_PATH))
+
+    if args.monitor is None:
+        args.monitor = sel.monitor
+    apps = tr("、", ", ").join(sel.apps) or tr("（无）", "(none)")
+    if sel.mode == selection.ALLOW:
+        print(tr("只观察：{apps}", "Watching only: {apps}", apps=apps))
+    else:
+        print(tr("屏蔽：{apps}", "Hiding: {apps}", apps=apps))
+    print(tr("想重新选择，用 python -m glance --pick", "To choose again, use python -m glance --pick"))
+
+    # 配置里写 "focus_title": false 时，focus 事件不带窗口标题
+    config = selection.read_config()
+    focus_title = config.get("focus_title", True)
+    workers = ocr_workers(config)
+    level = power(config, args.power)
+    args.max_fps = max_fps(config, args.max_fps)
+    print(tr("满载档：认东西更勤，更占显卡", "Full power: looks for objects more often, more GPU load") if level == "full"
+          else tr("日常档：少占电脑（满载档用 start-full.bat 或 --power full）", "Everyday mode: light on the PC (full power: start-full.bat or --power full)"))
+    ocr_set = ocr.settings(config)
+    layer = EventLayer.from_config(config)
+    uia_set = uia.settings(config)
+
+    if args.gui_child:
+        from . import gui
+
+        gone = gui.stop_when_closed()
+        if args.hide_app and sel.mode == selection.DENY:
+            sel.apps.append(args.hide_app)
+
+    plugins.setup_logging()
+    dispatcher = plugins.Dispatcher()
+    dispatcher.live = True
+    builtins = builtin_plugins.factories(Path(args.log_dir), datetime.now(), full=level == "full")
+    dirs, entries = plugins.parse_config(config, selection.CONFIG_PATH.resolve().parent)
+    if args.gui_child:  # 没有黑窗口，不用打印
+        entries = [e for e in entries if e.name != "builtin:console"]
+    dispatcher.load(dirs, entries, builtins)
+    log_paths = "、".join(str(r.module.path) for r in dispatcher.runners if isinstance(r.module, builtin_plugins.LogFile))
+
+    if args.monitor > len(monitors(0)[1]):  # 保存时选的显示器现在没接
+        print(tr("没有第 {n} 块显示器，改看全部显示器", "There is no monitor {n}, watching all monitors instead", n=args.monitor))
+        args.monitor = 0
+    monitor, screen_list = monitors(args.monitor)
+    sources, notes = backends.make_sources(sel.mode == selection.ALLOW, args.backend, args.monitor)
+    for note in notes:
+        print(note)
+    emit = Emitter(gui.child_sink(dispatcher.publish) if args.gui_child else dispatcher.publish, layer)
+    dispatcher.emit = emit
+    matcher = load_icons(config, selection.CONFIG_PATH.resolve().parent, screen_list)
+    engine = load_rules(config, selection.CONFIG_PATH.resolve().parent)
+    rule_ocr = engine is not None and engine.has_ocr
+    if rule_ocr and ocr_set.mode == "off":
+        print(tr('配置里 "ocr" 是 "off"：规则包里的 ocr 规则不会运行', 'The config has "ocr": "off": ocr rules in rule packs will not run'))
+        rule_ocr = False
+    if ocr_set.mode == "full" or rule_ocr:
+        print(tr("正在加载 OCR 模型（第一次运行会自动下载，请稍等）...", "Loading OCR models (downloaded automatically on the first run, please wait)..."))
+        if rule_ocr:
+            engine.ocr = ocr.OCR.from_settings(ocr_set)  # 规则线程自己用一个，不和整屏 OCR 抢
+    if ocr_set.mode != "full":
+        print(tr("整屏 OCR 已关闭（配置 \"ocr\": \"{m}\"）", "Full-screen OCR is off (config \"ocr\": \"{m}\")", m=ocr_set.mode))
+    reader = None
+    if uia_set.enabled:
+        if sys.platform != "win32" or not uia.available():
+            print(tr("UIA 读取需要 Windows 和 uiautomation 库（pip install uiautomation），这次不读",
+                     "UIA reading needs Windows and the uiautomation library (pip install uiautomation); skipped this time"))
+        else:
+            reader = uia.Reader(uia_set)
+            print(tr("UIA 读取已开启：只读前台窗口里看得见的控件，密码框不读", "UIA reading is on: only visible controls in the foreground window, never password boxes")
+                  + (tr("；读得到字的窗口不再 OCR", "; windows UIA can read skip OCR") if uia_set.replace_ocr else ""))
+    rate = RateControl(max_fps=args.max_fps, fixed=args.interval)
+    pipe = Pipeline(sel, sources, monitor, screen_list, lambda: ocr.OCR.from_settings(ocr_set), emit, rate=rate,
+                    focus_title=focus_title, ocr_workers=workers, icons=matcher,
+                    frame_changes=dispatcher.wants_type("frame_change"), rules=engine, full_ocr=ocr_set.mode == "full",
+                    uia=reader, ocr_confirm=ocr_set.confirm,
+                    overlay_grabbers=backends.make_sources(True)[0] if sel.mode == selection.DENY and sel.apps else None)
+    dispatcher.grabber = pipe.grab
+    screens = [
+        {"screen": i, "left": s["left"], "top": s["top"], "width": s["width"],
+         "height": s["height"], "scale": screen_scale(s)}
+        for i, s in screen_list
+    ]
+
+    def ready():
+        for why in pipe.failed:
+            print(tr("截屏方式 {why}，已换下一种", "Capture method {why}, trying the next one", why=why))
+        speed = (tr("每 {n:g} 秒一帧", "one frame every {n:g} s", n=args.interval) if args.interval
+                 else tr("自适应，最高 {n:g} 帧/秒", "adaptive, up to {n:g} fps", n=args.max_fps))
+        print(tr("截屏方式：{name}（{speed}）", "Capture method: {name} ({speed})", name=pipe.backend_name, speed=speed))
+        if log_paths:
+            print(tr("开始观察屏幕，记录写入 {paths}，按 Ctrl+C 停止。", "Started watching the screen, logging to {paths}. Press Ctrl+C to stop.",
+                     paths=log_paths))
+        else:
+            print(tr("开始观察屏幕，按 Ctrl+C 停止。", "Started watching the screen. Press Ctrl+C to stop."))
+        emit(LifecycleEvent(state="start", detail=f"glance {__version__}", screens=screens,
+                            backend=pipe.backend_name, max_fps=round(1 / args.interval, 2) if args.interval else args.max_fps))
+
+    pipe.start(ready)
+    meter = perf.Meter()
+    perf_path = Path(args.log_dir) / f"{perf.PREFIX}{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    perf_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        next_stats = time.monotonic() + STATS_EVERY
+        while True:
+            time.sleep(0.2)
+            if args.gui_child and gone.is_set():  # 界面要它停：和按 Ctrl+C 一样收尾
+                raise KeyboardInterrupt
+            pipe.check()  # 哪个线程出错了，在这里报出来
+            emit.tick()  # 事件层：发出防抖稳定了的、合并好的事件和 digest
+            if time.monotonic() >= next_stats:
+                next_stats += STATS_EVERY
+                stats = dataclasses.replace(pipe.stats(), **meter.sample())
+                emit(stats)
+                with open(perf_path, "a", encoding="utf-8") as f:  # 只有占用数字，没有屏幕内容
+                    f.write(json.dumps(stats.to_dict(), ensure_ascii=False) + "\n")
+                if args.show_stats:
+                    line = tr("[状态] CPU {cpu:.1f}%  帧率 {fps:.1f}  截屏 {cap:.1f}ms  变化检测 {det:.1f}ms  OCR {ocr:.0f}ms  排队 {q}",
+                              "[status] CPU {cpu:.1f}%  fps {fps:.1f}  capture {cap:.1f}ms  detect {det:.1f}ms  OCR {ocr:.0f}ms  queue {q}",
+                              cpu=stats.cpu, fps=stats.fps, cap=stats.capture_ms, det=stats.detect_ms, ocr=stats.ocr_ms,
+                              q=stats.ocr_queue)
+                    if stats.gpu is not None:
+                        line += tr("  显卡 {g:.1f}%（整机 {t:.0f}%）", "  GPU {g:.1f}% (whole PC {t:.0f}%)", g=stats.gpu, t=stats.gpu_total)
+                    if stats.icon_ms is not None:
+                        line += tr("  图标 {ms:.1f}ms 超时 {n}", "  icons {ms:.1f}ms timeouts {n}", ms=stats.icon_ms, n=stats.icon_timeouts)
+                    if stats.ocr_reused:
+                        line += tr("  OCR 复用 {n}", "  OCR reused {n}", n=stats.ocr_reused)
+                    if stats.rule_ms is not None:
+                        line += tr("  规则 {ms:.1f}ms", "  rules {ms:.1f}ms", ms=stats.rule_ms)
+                    if stats.uia_ms is not None:
+                        line += tr("  UIA {ms:.0f}ms 超限 {n}", "  UIA {ms:.0f}ms limits {n}", ms=stats.uia_ms, n=stats.uia_limits)
+                    print(line, flush=True)
+    except KeyboardInterrupt:
+        print(tr("正在停止……", "Stopping..."), flush=True)
+        _ignore_ctrl_c(pipe.stop)
+        emit.flush()
+        emit(LifecycleEvent(state="stop"))
+    finally:
+        _ignore_ctrl_c(pipe.stop)
+        _ignore_ctrl_c(dispatcher.shutdown)
+
+
+def _ignore_ctrl_c(fn) -> None:
+    """停止过程中又按了 Ctrl+C：不要因此报一大段错，继续把该停的停掉。"""
+    try:
+        fn()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

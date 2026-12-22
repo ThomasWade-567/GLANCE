@@ -1,0 +1,8 @@
+{"schema": 1, "type": "lifecycle", "seq": 1, "ts": 1797231600.0, "frame": 0, "state": "start", "detail": "glance 0.1.0", "screens": [{"screen": 1, "left": 0, "top": 0, "width": 1920, "height": 1080, "scale": 100}]}
+{"schema": 1, "type": "focus", "seq": 2, "ts": 1797231600.1, "frame": 1, "app": "notepad.exe", "title": "笔记.txt - 记事本", "screen": 1}
+{"schema": 1, "type": "text", "seq": 3, "ts": 1797231600.6, "frame": 1, "text": "今日待办", "screen": 1, "bbox": [40, 90, 120, 24], "region": "top_left", "app": "notepad.exe", "confidence": 0.97}
+{"schema": 1, "type": "text", "seq": 4, "ts": 1797231602.0, "frame": 3, "text": "主线任务完成！领取奖励", "screen": 1, "bbox": [820, 60, 280, 32], "region": "top", "app": "game.exe", "confidence": 0.93}
+{"schema": 1, "type": "future_type", "seq": 5, "ts": 1797231602.0, "frame": 3, "note": "消费方必须忽略不认识的类型"}
+{"schema": 1, "type": "text", "seq": 6, "ts": 1797231602.5, "frame": 4, "text": "支线任务完成", "screen": 1, "bbox": [1500, 900, 160, 28], "region": "bottom_right", "app": "game.exe", "confidence": 0.88, "future_field": 1}
+{"schema": 1, "type": "focus", "seq": 7, "ts": 1797231603.0, "frame": 6, "app": "game.exe", "screen": 1}
+{"schema": 1, "type": "lifecycle", "seq": 8, "ts": 1797231603.2, "frame": 0, "state": "stop", "detail": ""}

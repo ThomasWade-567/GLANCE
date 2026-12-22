@@ -1,0 +1,31 @@
+{
+  "marks": [
+    {
+      "at": 0.2,
+      "expect": "now: SystemSettings.exe",
+      "within_s": 5,
+      "must_not": [
+        "蓝牙",
+        "WLAN",
+        "飞行模式"
+      ]
+    },
+    {
+      "at": 10.0,
+      "expect": "蓝牙: off (was on)",
+      "within_s": 5
+    },
+    {
+      "at": 18.0,
+      "must_not": [
+        "WLAN"
+      ],
+      "within_s": 6
+    },
+    {
+      "at": 25.0,
+      "expect": "飞行模式: on (was off)",
+      "within_s": 5
+    }
+  ]
+}

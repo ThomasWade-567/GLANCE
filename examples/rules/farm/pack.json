@@ -1,0 +1,16 @@
+{
+  "_note": "Example only. The positions and colours are rough guesses for a 1280x720 window and will not match your game exactly: re-draw each area with `python -m glance rule-capture --pack farm --name energy --kind gauge --direction up`. 示例：位置和颜色只是按 1280x720 窗口估的，请用 rule-capture 重新框选。",
+  "apps": ["farm.exe"],
+  "base": [1280, 720],
+  "fps": 5,
+  "rules": [
+    {"name": "energy", "kind": "gauge", "roi": [1238, 540, 12, 150], "color": "#d8b44a", "tolerance": 60,
+     "direction": "up", "step": 10, "text": "体力 {value}%"},
+    {"name": "health", "kind": "gauge", "roi": [1210, 540, 12, 150], "color": "#e04a2a", "tolerance": 60,
+     "direction": "up", "step": 10, "text": "生命 {value}%"},
+    {"name": "energy_low", "all": ["energy < 20"], "priority": "high",
+     "text": "体力不到 20%，该休息或吃东西了", "text_off": "体力恢复到 20% 以上"},
+    {"name": "health_low", "all": ["health < 30", "health > 0"], "priority": "high",
+     "text": "生命不到 30%", "text_off": "生命恢复到 30% 以上"}
+  ]
+}

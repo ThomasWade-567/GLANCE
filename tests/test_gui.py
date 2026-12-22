@@ -1,0 +1,254 @@
+"""图形界面里不依赖窗口的部分：改配置、首页的字、启动和停止看屏幕的进程。不需要 Windows。
+
+运行：python -m tests.test_gui
+"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from glance import gui, i18n
+from glance.__main__ import max_fps
+from glance.plugins import DEFAULT_PLUGINS
+from glance.selection import ALLOW, DENY
+
+# 假的「看屏幕的进程」：说自己开始了、发几个事件，然后等标准输入断开
+CHILD = r'''
+import json, sys, time
+from glance.gui import child_sink, stop_when_closed
+gone = stop_when_closed()
+send = child_sink(lambda e: None)
+print("loading")
+send({"type": "lifecycle", "state": "start", "ts": 1})
+send({"type": "stats", "cpu": 12.0, "gpu": 3.0, "mem_mb": 900})
+send({"type": "text", "app": "notepad.exe", "text": "会议 5 分钟后开始", "ts": 2})
+gone.wait(20)
+'''
+
+
+def engine(code: str) -> gui.Engine:
+    return gui.Engine([sys.executable, "-c", code], settle_s=0.1)
+
+
+def until(ok, seconds: float = 10.0) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if ok():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_feature_switch_keeps_other_settings():
+    config = {"uia": {"replace_ocr": True}, "plugins": [{"name": "builtin:objects", "enabled": False, "options": {"zoom": True}}]}
+    for name in ("uia", "objects", "mcp"):
+        assert not gui.feature_on(config, name)
+        gui.set_feature(config, name, True)
+        assert gui.feature_on(config, name)
+    assert config["uia"] == {"replace_ocr": True, "enabled": True}
+    assert config["plugins"] == [{"name": "builtin:objects", "enabled": True, "options": {"zoom": True}},
+                                 {"name": "builtin:mcp", "enabled": True}]
+    gui.set_feature(config, "mcp", False)
+    assert not gui.feature_on(config, "mcp") and len(config["plugins"]) == 2
+
+
+def test_log_off_turns_every_log_off_and_defaults_stay_clean():
+    config = {}
+    assert gui.feature_on(config, "log")  # 没写 plugins 时默认就在写日志
+    gui.set_feature(config, "log", False)
+    assert not gui.feature_on(config, "log")
+    assert [p["name"] for p in config["plugins"]] == ["builtin:console", "builtin:logfile"]
+    assert DEFAULT_PLUGINS[1]["enabled"] is True
+    config = {"plugins": [{"name": "builtin:logfile"}, {"name": "builtin:logfile", "options": {"format": "jsonl"}}]}
+    gui.set_feature(config, "log", False)
+    assert not any(p["enabled"] for p in config["plugins"])
+
+
+def test_switching_mode_keeps_both_lists():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "glance-config.json"
+        path.write_text(json.dumps({"mode": "deny", "apps": ["chat.exe"], "language": "zh", "power": "full"}), encoding="utf-8")
+        e = engine("")
+        api = gui.Api(e, path)
+        assert api.set_mode(ALLOW)["apps"] == []
+        assert api.flip_app("Game.exe")["apps"] == ["game.exe"]
+        s = api.set_mode(DENY)
+        assert (s["mode"], s["apps"], s["full"]) == (DENY, ["chat.exe"], True)
+        assert api.flip_app("chat.exe")["apps"] == []
+        assert api.set_mode(ALLOW)["apps"] == ["game.exe"]
+        api.set_full(False)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert (saved["language"], saved["power"]) == ("zh", "daily")
+        assert e.status == gui.OFF  # 没在看的时候改设置，不会自己开始看
+        e.close()
+
+
+def test_close_choice_is_saved_without_restarting():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "glance-config.json"
+        path.write_text(json.dumps({"mode": "deny", "apps": ["chat.exe"]}), encoding="utf-8")
+        e = engine(CHILD)
+        api = gui.Api(e, path)
+        assert api.state()["settings"]["on_close"] == gui.TRAY
+        api.toggle()
+        assert until(lambda: e.status == gui.ON)
+        proc = e._proc
+        assert api.set_option("on_close", gui.QUIT)["settings"]["on_close"] == gui.QUIT
+        time.sleep(0.6)
+        assert e._proc is proc and e.status == gui.ON
+        assert json.loads(path.read_text(encoding="utf-8"))["apps"] == ["chat.exe"]
+        e.close()
+
+
+def test_options():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "glance-config.json"
+        path.write_text(json.dumps({"mode": "deny", "gui": {"theme": "pink"}}), encoding="utf-8")
+        e = engine("")
+        api = gui.Api(e, path)
+        s = api.state()["settings"]
+        assert s == {"on_close": "tray", "theme": "system", "check_updates": True, "language": "auto", "max_fps": 60,
+                     "look_back": 30, "autostart": False}  # 写错的 theme 当作默认
+        api.set_option("theme", "dark")
+        api.set_option("max_fps", 30)
+        s = api.set_option("look_back", 0)
+        assert (s["settings"]["theme"], s["settings"]["max_fps"], s["settings"]["look_back"]) == ("dark", 30, 0)
+        assert not s["features"]["mcp"]  # 改回看时长不会顺手打开 AI 访问
+        assert api.set_feature("mcp", True)["settings"]["look_back"] == 0
+        try:
+            api.set_option("max_fps", 100000)
+            raise AssertionError("should fail")
+        except ValueError:
+            pass
+        try:
+            assert api.set_option("language", "en")["lang"] == "en"
+        finally:
+            i18n.set_language("zh")
+        e.close()
+
+
+def test_max_fps_setting():
+    assert max_fps({}) == 60 and max_fps({"max_fps": 30}) == 30 and max_fps({"max_fps": 30}, 10) == 10
+    for bad in (0, "30", True):
+        try:
+            max_fps({"max_fps": bad})
+            raise AssertionError("should fail")
+        except ValueError:
+            pass
+
+
+def test_broken_config_is_reported_not_overwritten():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "glance-config.json"
+        path.write_text("{ oops", encoding="utf-8")
+        e = engine("")
+        api = gui.Api(e, path)
+        assert api.state()["status"] == gui.ERROR
+        try:
+            api.set_full(True)
+            raise AssertionError("should fail")
+        except ValueError:
+            pass
+        assert path.read_text(encoding="utf-8") == "{ oops"
+        e.close()
+
+
+def test_first_start_saves_a_choice():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "glance-config.json"
+        e = engine(CHILD)
+        api = gui.Api(e, path)
+        assert api.state()["first"] and api.state()["status"] == gui.OFF
+        api.toggle()
+        assert until(lambda: e.status == gui.ON)
+        assert json.loads(path.read_text(encoding="utf-8"))["mode"] == DENY and not api.state()["first"]
+        e.close()
+
+
+def test_recent_lines():
+    r = gui.Recent()
+    toggle = {"type": "uia", "app": "systemsettings.exe", "role": "toggle", "name": "蓝牙", "state": "off", "ts": 1}
+    r.feed(toggle)
+    assert not r.lines  # 第一次读到的开关不说
+    r.feed({**toggle, "state": "on"})
+    r.feed({"type": "object", "text": "看到：car", "ts": 2})
+    r.feed({"type": "uia", "app": "a.exe", "role": "button", "name": "保存", "text": "a.exe 的按钮：保存", "ts": 3})
+    r.feed({"type": "object", "text": "看到：car", "ts": 4})
+    assert [x["text"] for x in r.lines] == ["看到：car（推测）", "systemsettings：蓝牙 → 开"]
+
+
+def test_recent_skips_its_own_window():
+    r = gui.Recent()
+    r.feed({"type": "focus", "app": gui.OWN, "text": f"切换到 {gui.OWN}", "ts": 1})
+    assert not r.lines
+    closed = f"{gui.OWN} — Glance"
+    r.feed({"type": "focus", "app": "a.exe", "closed": closed, "text": f"关掉了 {closed}；切换到 a.exe", "ts": 2})
+    assert r.lines[0]["text"] == "切换到 a.exe"
+
+
+def test_descendants():
+    assert gui.descendants({2: 1, 3: 2, 4: 9, 1: 0}, 1) == {1, 2, 3}
+
+
+def test_engine_start_pause_restart():
+    e = engine(CHILD)
+    seen = []
+    e.on_change = lambda: seen.append(e.status)
+    e.start()
+    assert until(lambda: e.status == gui.ON and e.recent.lines and e.stats)
+    assert e.recent.lines[0]["text"] == "notepad：会议 5 分钟后开始" and gui.load_word(e.stats) == "中等"
+    first = e._proc
+    e.restart()
+    assert until(lambda: e._proc is not None and e._proc is not first and e.status == gui.ON)
+    assert first.poll() == 0  # 是自己好好停下的，不是被强行关掉的
+    second = e._proc
+    e.stop()
+    assert until(lambda: e.status == gui.OFF)
+    assert second.poll() == 0 and e.stats == {}
+    assert seen == [gui.STARTING, gui.ON, gui.STARTING, gui.ON, gui.STOPPING, gui.OFF]
+    e.close()
+
+
+def test_engine_reports_a_crash():
+    e = engine("print('loading'); raise SystemExit('no screen')")
+    e.start()
+    assert until(lambda: e.status == gui.ERROR)
+    assert "no screen" in e.error
+    e.close()
+
+
+def test_child_stops_when_window_is_gone():
+    r, w = os.pipe()
+    gone = gui.stop_when_closed(r)
+    assert not gone.wait(0.1)
+    os.close(w)
+    assert gone.wait(5)
+
+
+def test_child_sink_forwards_only_what_the_window_shows():
+    out, got = io.StringIO(), []
+    sink = gui.child_sink(got.append, out)
+    sink({"type": "frame_change"})
+    sink({"type": "text", "text": "一\n二"})
+    assert len(got) == 2
+    assert out.getvalue().count("\n") == 1 and out.getvalue().startswith(gui.MARK)
+
+
+def test_tray_icons_differ():
+    try:
+        import PIL  # noqa: F401  随 pystray 装上，只在 Windows 上需要
+    except ImportError:
+        return
+    pics = {s: gui.eye_icon(s).tobytes() for s in (gui.ON, gui.OFF, gui.ERROR)}
+    assert len(set(pics.values())) == 3
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

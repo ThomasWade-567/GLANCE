@@ -1,0 +1,6 @@
+{"schema": 1, "type": "lifecycle", "seq": 1, "ts": 1797231600.0, "frame": 0, "state": "start", "detail": "glance 0.5.0", "screens": [{"screen": 1, "left": 0, "top": 0, "width": 1920, "height": 1080, "scale": 100}]}
+{"schema": 1, "type": "focus", "seq": 2, "ts": 1797231600.1, "frame": 0, "app": "explorer.exe", "title": "下载", "screen": 1, "source": "core"}
+{"schema": 1, "type": "focus", "seq": 3, "ts": 1797231608.0, "frame": 16, "app": "CalculatorApp.exe", "title": "计算器", "screen": 1, "source": "core"}
+{"schema": 1, "type": "uia", "seq": 4, "ts": 1797231608.4, "frame": 16, "app": "CalculatorApp.exe", "role": "text", "name": "显示为 0", "text": "CalculatorApp.exe 的文字：显示为 0", "bbox": [700, 200, 300, 60], "source": "core:uia"}
+{"schema": 1, "type": "uia", "seq": 5, "ts": 1797231611.0, "frame": 22, "app": "CalculatorApp.exe", "role": "text", "name": "显示为 12", "text": "CalculatorApp.exe 的文字：显示为 12", "bbox": [700, 200, 300, 60], "source": "core:uia"}
+{"schema": 1, "type": "focus", "seq": 6, "ts": 1797231620.0, "frame": 40, "app": "explorer.exe", "title": "下载", "closed": "CalculatorApp.exe — 计算器", "screen": 1, "source": "core"}

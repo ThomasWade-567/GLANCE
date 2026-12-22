@@ -1,0 +1,18 @@
+{
+  "marks": [
+    {
+      "at": 0.1,
+      "expect": "now: game.exe",
+      "within_s": 5
+    },
+    {
+      "at": 9.0,
+      "must_not": [
+        "生命值",
+        "menu",
+        "自动存档"
+      ],
+      "within_s": 16
+    }
+  ]
+}

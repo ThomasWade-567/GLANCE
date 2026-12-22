@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Glance</title>
+<style>
+:root{--bg:#eef2f5;--card:#fff;--ink:#16202b;--mut:#52606d;--line:#d5dde4;--acc:#0b6789;--on:#fff;--soft:#dcebf2;--off:#7b8894;--bad:#a34a00}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#11171d;--card:#1a222a;--ink:#e8eef3;--mut:#a0adb9;--line:#2d3843;--acc:#63c3e6;--on:#0a1a22;--soft:#1d3a47;--bad:#f0a266;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#11171d;--card:#1a222a;--ink:#e8eef3;--mut:#a0adb9;--line:#2d3843;--acc:#63c3e6;--on:#0a1a22;--soft:#1d3a47;--bad:#f0a266;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;height:100vh;display:flex;background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;user-select:none}
+button{font:inherit;color:inherit;border:0;background:none;text-align:left;cursor:pointer}
+button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+h1{margin:0;font-size:26px;font-weight:600;line-height:1.3}
+h2{margin:0;font-size:17px;font-weight:600}
+p{margin:0}
+[hidden]{display:none!important}
+.mut{color:var(--mut)}.small{font-size:14px}
+nav{width:168px;flex:none;padding:16px 12px;display:flex;flex-direction:column;gap:4px}
+nav button{padding:12px 14px;border-radius:8px;color:var(--mut)}
+nav button.on{background:var(--card);color:var(--ink);font-weight:600}
+main{flex:1;min-width:0;padding:16px 32px 24px 20px;overflow-y:auto}
+section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
+.box{background:var(--card);border-radius:14px;padding:22px 24px;display:flex;flex-direction:column;gap:16px;min-width:0}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.row{display:flex;align-items:center;gap:20px}
+.grow{flex:1;min-width:0}
+#hero{flex-direction:row;align-items:center;gap:24px;padding:28px}
+#hero svg{flex:none}
+#title{font-size:32px}
+#sub{overflow-wrap:anywhere}
+.main{background:var(--acc);color:var(--on);font-weight:600;font-size:16px;padding:13px 30px;border-radius:9px;white-space:nowrap}
+.seg{display:flex;gap:4px;background:var(--bg);padding:4px;border-radius:10px;align-self:flex-start}
+.seg.up{background:var(--card)}
+.seg button{padding:9px 18px;border-radius:7px;color:var(--mut)}
+.seg button.on{background:var(--acc);color:var(--on);font-weight:600}
+.bar{height:6px;border-radius:3px;background:var(--line);margin-top:6px;overflow:hidden}
+.bar div{height:6px;border-radius:3px;background:var(--acc)}
+.num{font-variant-numeric:tabular-nums}
+.line{display:flex;gap:20px;font-size:14px}
+.line span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:16px}
+.app{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card);padding:0}
+.app:hover{border-color:var(--acc)}
+.pic{height:130px;background:var(--soft);display:flex;align-items:center;justify-content:center;gap:10px;font-size:14px;color:var(--mut)}
+.pic img{max-width:100%;max-height:100%}
+.pic.black{background:#05080b;color:#b4c0ca}
+.name{padding:11px 14px 13px}
+.name div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.feat{display:flex;align-items:center;gap:20px;padding:14px 0;border-top:1px solid var(--line)}
+.feat:first-child{border-top:0}
+.sw{width:46px;height:26px;border-radius:13px;background:var(--off);padding:3px;display:flex;flex:none}
+.sw.on{background:var(--acc);justify-content:flex-end}
+.sw i{width:20px;height:20px;border-radius:10px;background:#fff}
+#refresh{color:var(--acc);padding:4px 8px;display:flex;align-items:center;gap:8px;white-space:nowrap}
+#refresh i{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--acc);display:none}
+#refresh.busy{color:var(--mut);cursor:default}
+#refresh.busy i{display:block;animation:turn .8s linear infinite}
+@keyframes turn{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){#refresh.busy i{animation:none}}
+.group{gap:0;padding:18px 24px 6px}
+.group h2{padding-bottom:6px}
+.group .feat:first-of-type{border-top:0}
+.group .seg{align-self:center;flex:none}
+.group .seg button{padding:7px 14px}
+.plain{border:1px solid var(--line);border-radius:8px;padding:7px 16px;white-space:nowrap}
+.plain:hover{border-color:var(--acc)}
+.plain:disabled{color:var(--mut);cursor:default;border-color:var(--line)}
+.note{background:var(--soft);border-radius:10px;padding:12px 16px}
+</style>
+</head>
+<body>
+<nav id="nav"></nav>
+<main>
+<section id="home">
+  <div class="box" id="hero">
+    <svg id="eye" aria-hidden="true" width="104" height="64" viewBox="0 0 104 64" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></svg>
+    <div class="grow"><h1 id="title"></h1><p class="mut" id="sub"></p></div>
+    <button class="main" id="toggle"></button>
+  </div>
+  <div class="two">
+    <div class="box"><h2 id="load"></h2><div id="meters" style="display:flex;flex-direction:column;gap:14px"></div></div>
+    <div class="box"><h2 id="powerTitle"></h2><div class="seg" id="power"></div><p class="mut" id="powerText"></p></div>
+  </div>
+  <div class="box" style="gap:10px"><h2 id="recentTitle"></h2><div id="recent" style="display:flex;flex-direction:column;gap:10px"></div></div>
+</section>
+<section id="watch" hidden>
+  <p class="note" id="first" hidden></p>
+  <div class="row"><h1 class="grow" id="watchTitle"></h1><div class="seg up" id="mode"></div></div>
+  <div class="row"><p class="mut grow" id="watchHint"></p><button class="small" id="refresh"><i></i><span id="refreshText"></span></button></div>
+  <div class="seg up" id="monitors" hidden></div>
+  <div class="cards" id="cards"></div>
+</section>
+<section id="feat" hidden>
+  <h1 id="featTitle"></h1>
+  <div class="box" id="feats" style="padding:4px 24px;gap:0"></div>
+  <p class="mut small" id="featNote"></p>
+</section>
+<section id="settings" hidden>
+  <h1 id="settingsTitle"></h1>
+  <div id="groups" style="display:flex;flex-direction:column;gap:18px"></div>
+</section>
+</main>
+<script>
+"use strict";
+// 屏幕上读来的字、窗口标题都只用 textContent 放进页面，不当作 HTML
+const $ = (id) => document.getElementById(id);
+const OPEN = '<path d="M5 32C20 12 35 5 52 5s32 7 47 27C84 52 69 59 52 59S20 52 5 32z"/>';
+const EYES = { on: OPEN + '<circle cx="52" cy="32" r="14" fill="var(--acc)" stroke="none"/>',
+  off: '<path d="M5 26C20 44 35 50 52 50s32-6 47-24M27 44l-6 10M52 50v11M77 44l6 10"/>',
+  error: OPEN + '<path d="M52 20v13M52 44v1"/>' };
+EYES.starting = EYES.on;
+EYES.stopping = EYES.off;
+let S = null, page = "home", api = null, cards = [], monitors = 1, refreshing = false, refreshFailed = false;
+const t = (zh, en) => S.lang === "zh" ? zh : en;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function segment(box, items) { // items：[文字, 选中没有, 点了做什么]
+  box.replaceChildren(...items.map(([text, on, act]) => {
+    const b = el("button", on ? "on" : "", text);
+    b.setAttribute("aria-pressed", on);
+    b.addEventListener("click", act);
+    return b;
+  }));
+}
+async function call(name, ...args) {
+  S = await api[name](...args);
+  render();
+}
+function scope() {
+  const list = S.apps.join(t("、", ", "));
+  if (S.mode === "allow") return list ? t("仅观察：", "Only: ") + list : t("尚未选择软件，当前不会读取任何内容", "No app chosen yet, so nothing is seen");
+  const where = S.monitor ? t(`观察显示器 ${S.monitor}`, `Monitor ${S.monitor}`) : t("观察整个屏幕", "The whole screen");
+  return where + (list ? t("，已屏蔽：", ", except: ") + list : t("，未屏蔽任何软件", ", nothing hidden"));
+}
+
+function renderHome() {
+  const st = S.status, live = st === "on" || st === "starting";
+  $("eye").innerHTML = EYES[st];
+  $("eye").setAttribute("stroke", { on: "var(--acc)", starting: "var(--off)", error: "var(--bad)" }[st] || "var(--off)");
+  $("title").textContent = { on: t("正在观察", "Watching"), starting: t("正在启动…", "Starting..."), stopping: t("正在停止…", "Stopping..."), off: t("已暂停", "Paused"), error: t("运行出错", "Something went wrong") }[st];
+  $("sub").textContent = st === "error" ? S.error : live ? scope() : st === "off" ? t("当前不读取屏幕，也不保存记录。", "Nothing is watched or recorded.") : "";
+  $("toggle").textContent = live ? t("暂停", "Pause") : t("开始", "Start");
+  const u = S.usage;
+  $("load").textContent = t("资源占用：", "Resource usage: ") + (live ? (u ? u.word : t("正在检测…", "measuring...")) : t("无", "none"));
+  const rows = [[t("处理器", "CPU"), u && u.cpu, "%"], [t("显卡", "GPU"), u && u.gpu, "%"], [t("内存", "Memory"), u && u.mem_mb, "GB"]];
+  $("meters").replaceChildren(...rows.map(([name, v, unit]) => {
+    const box = el("div"), head = el("div", "small num"), bar = el("div", "bar"), fill = el("div"), known = v !== null && v !== undefined;
+    head.style.cssText = "display:flex;justify-content:space-between";
+    head.append(el("span", "", name), el("span", "mut", !known ? (live ? "…" : "0") : unit === "%" ? Math.round(v) + "%" : (v / 1024).toFixed(1) + " GB"));
+    fill.style.width = (!known ? 0 : unit === "%" ? Math.min(v, 100) : u.total_mb ? 100 * v / u.total_mb : 0) + "%";
+    bar.append(fill);
+    box.append(head, bar);
+    return box;
+  }));
+  $("powerTitle").textContent = t("性能模式", "Performance mode");
+  segment($("power"), [[t("日常档", "Everyday"), !S.full, () => call("set_full", false)], [t("满载档", "Full power"), S.full, () => call("set_full", true)]]);
+  $("powerText").textContent = S.full ? t("提高物体识别频率，显卡占用较高。适合电脑空闲时使用。", "Looks for objects more often and uses more GPU. For when the PC is free.")
+    : t("降低资源占用，减少对其他软件的影响。适合长时间运行。", "Stays out of the way of other apps. Fine to leave on.");
+  $("recentTitle").textContent = t("最近识别", "Seen recently");
+  $("recent").replaceChildren(...(S.recent.length ? S.recent.map((r) => {
+    const line = el("div", "line");
+    line.append(el("span", "mut num", r.at), el("span", "", r.text));
+    return line;
+  }) : [el("p", "mut small", t("暂无内容。识别到的文字和物体会显示在这里，退出 Glance 后清除。", "Nothing yet. What Glance sees shows up here and is gone when you quit."))]));
+}
+
+function renderWatch() {
+  const allow = S.mode === "allow";
+  $("first").hidden = !S.first;
+  $("first").textContent = t("首次使用：请先点击需要屏蔽的软件，再回到首页点击「开始」。", "First time: click the apps Glance should not see, then press Start on the Home page.");
+  $("watchTitle").textContent = t("观察范围", "What to watch");
+  segment($("mode"), [[t("整个屏幕", "Whole screen"), !allow, () => watchCall("set_mode", "deny")], [t("仅选中的软件", "Only chosen apps"), allow, () => watchCall("set_mode", "allow")]]);
+  $("watchHint").textContent = allow ? t("点击选择允许 Glance 观察的软件，其他软件的内容不会被读取。", "Click the apps Glance may see. It sees nothing else.")
+    : t("点击软件可屏蔽，再次点击取消。已屏蔽软件的内容不会被读取。", "Click to hide an app, click again to show it. Hidden apps are black to Glance.");
+  renderRefresh();
+  $("monitors").hidden = allow || monitors < 2;
+  segment($("monitors"), Array.from({ length: monitors + 1 }, (_, i) => [i ? t(`显示器 ${i}`, `Monitor ${i}`) : t("全部显示器", "All monitors"), S.monitor === i, () => call("set_monitor", i)]));
+}
+function renderCards() {
+  $("cards").replaceChildren(...cards.map((c) => {
+    const b = el("button", "app"), pic = el("div", c.seen ? "pic" : "pic black"), name = el("div", "name");
+    if (!c.seen) pic.textContent = S.mode === "allow" ? t("未选择，点击添加", "Not chosen, click to add") : t("已屏蔽，点击取消", "Hidden, click to show");
+    else if (c.img) { const i = el("img"); i.alt = ""; i.src = "data:image/png;base64," + c.img; pic.append(i); }
+    else pic.textContent = t("无预览", "No preview");
+    const app = el("div", "", c.name);
+    app.style.fontWeight = 600;
+    name.append(app, el("div", "mut small", c.name === c.app ? c.sub : c.app + " · " + c.sub));
+    b.append(pic, name);
+    b.setAttribute("aria-pressed", c.seen);
+    b.addEventListener("click", () => watchCall("flip_app", c.app));
+    return b;
+  }));
+}
+function renderRefresh() {
+  $("refresh").classList.toggle("busy", refreshing);
+  $("refreshText").textContent = refreshing ? t("正在刷新…", "Refreshing...") : refreshFailed ? t("刷新失败，请重试", "Refresh failed, try again") : t("刷新", "Refresh");
+}
+async function refreshCards() {
+  if (refreshing) return;
+  refreshing = true;
+  renderRefresh();
+  try { // 至少转半秒：太快了看不出有没有刷新
+    await Promise.all([loadCards(true), new Promise((done) => setTimeout(done, 500))]);
+    refreshFailed = false;
+  } catch (e) {
+    refreshFailed = true;
+  }
+  refreshing = false;
+  renderRefresh();
+}
+async function loadCards(refresh) {
+  const w = await api.windows(refresh);
+  cards = w.cards;
+  monitors = w.monitors;
+  renderWatch();
+  renderCards();
+}
+async function watchCall(name, arg) {
+  await call(name, arg);
+  await loadCards(false);
+}
+
+function renderFeats() {
+  $("featTitle").textContent = t("功能", "Features");
+  const cheap = t("资源占用低", "Low usage"), some = t("资源占用较高", "Higher usage");
+  const rows = [
+    ["", t("文字识别", "Read text on screen"), t("识别屏幕上的中文和英文。基础功能，不能单独关闭。", "Chinese and English. The core of Glance, always on."), t("始终开启", "Always on")],
+    ["uia", t("界面信息读取", "Read text and switches from apps"), t("直接读取软件界面中的文字和开关状态，比图像识别更准确。", "More exact than reading the picture, and knows if a switch is on or off."), cheap],
+    ["objects", t("物体识别", "Recognize objects"), t("识别画面中的车辆、杯子、键盘等常见物体，结果会标注为推测。首次开启需联网下载模型。", "Cars, cups, keyboards and other everyday things, marked as a guess. Downloads a model the first time."), some],
+    ["motion", t("移动与视角检测", "Walking and turning"), t("用于第一人称游戏，检测角色移动和视角转动。日常使用建议关闭，滚动网页可能被误判为转动。", "For first-person games: knows if the view moves or turns. Turn it off otherwise, scrolling a page looks like turning."), some],
+    ["mcp", t("AI 访问", "Let the AI ask"), t("允许 AI 助手查询屏幕内容，并回看最近的画面。查询到的文字和图片会发送给该助手的服务商（例如 Claude 对应 Anthropic）。", "The AI can ask what is on screen and look back a few seconds. What it sees goes to the company behind it (for Claude, Anthropic)."), cheap],
+    ["log", t("保存记录", "Keep a log"), t("将识别到的文字保存为文件，仅存储在本机。", "Saves the text it sees to a file on this PC only."), cheap],
+  ];
+  $("feats").replaceChildren(...rows.map(([id, name, desc, cost]) => {
+    const row = el("div", "feat"), text = el("div", "grow"), title = el("div", "", name);
+    title.style.fontWeight = 600;
+    text.append(title, el("div", "mut small", desc));
+    row.append(text, el("span", "mut small", cost));
+    if (id) {
+      const on = !!S.features[id], b = el("button", on ? "sw on" : "sw");
+      b.setAttribute("role", "switch");
+      b.setAttribute("aria-checked", on);
+      b.setAttribute("aria-label", name);
+      b.append(el("i"));
+      b.addEventListener("click", () => call("set_feature", id, !on));
+      row.append(b);
+    }
+    return row;
+  }));
+  $("featNote").textContent = t("更改会自动保存。Glance 将重新启动几秒，然后按新设置运行。", "Saved right away. Glance pauses a few seconds, then goes on with the new settings.");
+}
+
+function choice(name, options) { // options：[值, 文字]
+  const box = el("div", "seg");
+  segment(box, options.map(([value, text]) => [text, S.settings[name] === value, () => call("set_option", name, value)]));
+  return box;
+}
+function onOff(name, label) {
+  const on = !!S.settings[name], b = el("button", on ? "sw on" : "sw");
+  b.setAttribute("role", "switch");
+  b.setAttribute("aria-checked", on);
+  b.setAttribute("aria-label", label);
+  b.append(el("i"));
+  b.addEventListener("click", () => call("set_option", name, !on));
+  return b;
+}
+function plain(text, act, disabled) {
+  const b = el("button", "plain", text);
+  b.disabled = !!disabled;
+  b.addEventListener("click", act);
+  return b;
+}
+function updateRow() {
+  const u = S.update, busy = u.status === "checking" || u.status === "installing";
+  const text = {
+    idle: t("尚未检查更新。", "Not checked yet."),
+    checking: t("正在检查更新…", "Checking..."),
+    latest: t("已是最新版本。", "This is the latest version."),
+    available: t("有新版本可用", "A new version is available") + (u.version && u.version !== S.version ? ` (${u.version})` : "") + t("。更新时 Glance 会自动重新启动。", ". Glance restarts to update."),
+    installing: t("正在更新，完成后会自动重新启动…", "Updating, Glance will restart..."),
+    failed: t("更新未完成：", "Update failed: ") + u.error,
+    unsupported: t("当前安装方式不支持自动更新，请前往 GitHub 下载新版本。", "This install can't update itself. Get new versions from GitHub."),
+  }[u.status];
+  const button = u.status === "available" ? plain(t("立即更新", "Update now"), () => call("install_update"))
+    : plain(t("检查更新", "Check now"), () => call("check_update"), busy || u.status === "unsupported");
+  return [t("当前版本 ", "Version ") + S.version, text, button];
+}
+function renderSettings() {
+  $("settingsTitle").textContent = t("设置", "Settings");
+  if (!S.settings) { // 配置文件读不了
+    $("groups").replaceChildren(el("p", "note", S.error), plain(t("打开配置文件", "Open the config file"), () => api.open_config()));
+    return;
+  }
+  const quit = S.settings.on_close === "quit", auto = t("开机时启动", "Start with Windows"), check = t("自动检查更新", "Check for updates automatically");
+  const groups = [
+    [t("常规", "General"), [
+      [auto, t("登录 Windows 后在后台启动，仅显示托盘图标。", "Starts in the background after you sign in, tray icon only."), onOff("autostart", auto)],
+      [t("关闭窗口时", "When the window is closed"), quit ? t("停止观察并完全退出，托盘图标一并关闭。", "Stops watching and quits, tray icon included.")
+        : t("窗口隐藏到右下角托盘，Glance 继续在后台运行。", "The window goes to the tray and Glance keeps running."),
+        choice("on_close", [["tray", t("最小化到托盘", "Keep in tray")], ["quit", t("完全退出", "Quit")]])],
+      [t("外观", "Appearance"), "", choice("theme", [["system", t("跟随系统", "System")], ["light", t("浅色", "Light")], ["dark", t("深色", "Dark")]])],
+      [t("语言", "Language"), "", choice("language", [["auto", t("跟随系统", "System")], ["zh", "中文"], ["en", "English"]])],
+    ]],
+    [t("性能", "Performance"), [
+      [t("最高捕获帧率", "Highest capture rate"), t("画面变化时每秒最多捕获的次数。降低后占用更少，但可能错过快速变化；画面静止时自动降低。", "How often the screen is captured while it changes. Lower uses less but may miss fast changes. It drops by itself while the screen is still."),
+        choice("max_fps", [[60, "60"], [30, "30"], [15, "15"]])],
+    ]],
+    [t("隐私与数据", "Privacy and data"), [
+      [t("AI 可回看时长", "How far back the AI can look"), t("最近的画面仅保存在内存中，退出后清除。需开启「AI 访问」。", "Recent pictures stay in memory only and are gone when you quit. Needs AI access on."),
+        choice("look_back", [[30, t("30 秒", "30 s")], [10, t("10 秒", "10 s")], [0, t("关闭", "Off")]])],
+      [t("识别记录", "Log files"), t("保存在本机的文字记录和性能记录。", "The text and performance logs on this PC."), plain(t("打开文件夹", "Open folder"), () => api.open_logs())],
+      [t("配置文件", "Config file"), t("更多高级选项，适合熟悉的用户。", "More options, for advanced users."), plain(t("打开文件", "Open file"), () => api.open_config())],
+    ]],
+    [t("更新", "Updates"), [
+      updateRow(),
+      [check, t("每天连接 GitHub 检查一次，不会发送屏幕内容，也不会自动安装。", "Asks GitHub once a day. No screen content is sent and nothing is installed by itself."), onOff("check_updates", check)],
+    ]],
+  ];
+  $("groups").replaceChildren(...groups.map(([title, rows]) => {
+    const box = el("div", "box group");
+    box.append(el("h2", "", title), ...rows.map(([name, desc, control]) => {
+      const row = el("div", "feat"), text = el("div", "grow"), head = el("div", "", name);
+      head.style.fontWeight = 600;
+      text.append(head);
+      if (desc) text.append(el("div", "mut small", desc));
+      row.append(text, control);
+      return row;
+    }));
+    return box;
+  }));
+}
+
+let shown = "";
+function render() {
+  const now = JSON.stringify([S, page, monitors]);
+  if (now === shown) return; // 没变就不动页面，免得正要点的按钮被换掉
+  shown = now;
+  document.documentElement.dataset.theme = S.settings ? S.settings.theme : "system";
+  document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
+  const names = { home: t("首页", "Home"), watch: t("观察范围", "What to watch"), feat: t("功能", "Features"), settings: t("设置", "Settings") };
+  $("nav").replaceChildren(...Object.entries(names).map(([id, name]) => {
+    const b = el("button", id === page ? "on" : "", name);
+    if (id === page) b.setAttribute("aria-current", "page");
+    b.addEventListener("click", () => go(id));
+    return b;
+  }));
+  for (const id of Object.keys(names)) $(id).hidden = id !== page;
+  ({ home: renderHome, watch: renderWatch, feat: renderFeats, settings: renderSettings })[page]();
+}
+function go(id) {
+  page = id;
+  render();
+  if (id === "watch") refreshCards();
+}
+window.addEventListener("pywebviewready", async () => {
+  api = window.pywebview.api;
+  $("toggle").addEventListener("click", () => call("toggle"));
+  $("refresh").addEventListener("click", refreshCards);
+  S = await api.state();
+  go(S.first ? "watch" : "home");
+  setInterval(async () => { if (!document.hidden) call("state"); }, 1000);
+});
+</script>
+</body>
+</html>

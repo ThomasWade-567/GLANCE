@@ -1,0 +1,44 @@
+# 打包配置：让 GLANCE 能打成可以用 pip 安装的包（wheel）。
+# 打包命令：python -m build    （产物在 dist/ 文件夹）
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glance"
+dynamic = ["version"]
+description = "GLANCE (Glance 明眸): local-first real-time screen perception (capture, change detection, OCR)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "LicenseRef-GLANCE"
+license-files = ["LICENSE"]
+# 和 requirements.txt 保持一致
+dependencies = [
+    "mss>=9.0",
+    "numpy>=1.26",
+    "rapidocr>=3.0",
+    "onnxruntime>=1.17",
+    "opencv-python>=4.8",
+    "tokenizers>=0.20,<1",
+    'dxcam>=0.3; sys_platform == "win32"',
+    'windows-capture>=2.0; sys_platform == "win32"',
+    'uiautomation>=2.0.20,<3; sys_platform == "win32"',
+    'pywebview>=6.2,<7; sys_platform == "win32"',
+    'pystray>=0.19.5,<0.20; sys_platform == "win32"',
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+]
+
+[project.scripts]
+glance = "glance.__main__:main"
+
+[tool.setuptools]
+packages = ["glance", "glance.backends"]
+
+[tool.setuptools.package-data]
+glance = ["gui.html"]
+
+[tool.setuptools.dynamic]
+version = { attr = "glance.__version__" }
