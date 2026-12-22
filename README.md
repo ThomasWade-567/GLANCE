@@ -8,7 +8,7 @@ A source-available, local-first framework for real-time screen perception.
 
 GLANCE continuously watches your computer screen. Small models and classic algorithms detect "what changed" locally, and a large model steps in only when deeper understanding or a response is needed. Developers will be able to build all kinds of visual AI assistants on top of it through plugins.
 
-> **Status: v0.4 done, v0.5 in progress.** GLANCE is a Windows tool that captures up to 60 frames per second while the screen moves, writes down new text and the icons you choose, and sends everything it notices as structured events to [plugins](#plugins). Optionally it connects a vision model (local Ollama by default) that answers by rules you write, keeps track of the "current scene", and answers [your questions](#current-scene-and-questions-builtinscene-glance-ask) any time.
+> **Status: v0.6 done, v0.7 in progress.** GLANCE is a Windows tool that captures up to 60 frames per second while the screen moves, writes down new text and the icons you choose, and sends everything it notices as structured events to [plugins](#plugins). Optionally it connects a vision model (local Ollama by default) that answers by rules you write, keeps track of the "current scene", and answers [your questions](#current-scene-and-questions-builtinscene-glance-ask) any time.
 
 > **GLANCE is not provided for cheating.** Don't use it to gain an unfair advantage in games against other people; see [Statement of use](#statement-of-use).
 

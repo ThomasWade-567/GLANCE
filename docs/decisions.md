@@ -96,7 +96,7 @@ This file records the technical choices that are settled, and why. Its purpose: 
 | Window picker | Like a typical screen share picker, still tkinter: an Applications page (a thumbnail per app, multi-select → allow list), an Entire screen page (a thumbnail per monitor or "all" → deny list, saves `monitor`) and a Hide page (the deny list). What is saved depends on the page you're on. Thumbnails: windows via `PrintWindow`, monitors via mss, blacked out before shrinking, encoded to PNG with OpenCV; hidden apps are never captured and show black. The config only changes `mode`, `apps`, `monitor`; `--monitor` on the command line wins, and a saved monitor that's gone falls back to all | See at a glance what is chosen, long titles no longer cut off; no new dependency; previews respect the deny list too |
 | Store app names | Windows whose program is `applicationframehost.exe` (Settings, Calculator, ...) take the program of their `Windows.UI.Core.CoreWindow` child instead (e.g. `systemsettings.exe`). If it can't be found (the app is suspended) it stays `applicationframehost.exe` | Otherwise `systemsettings.exe` on the deny list hides nothing, and `applicationframehost.exe` would hide all such apps at once |
 
-## v0.5 decisions (in progress)
+## v0.5 decisions
 
 | Topic | Decision | Why |
 |---|---|---|

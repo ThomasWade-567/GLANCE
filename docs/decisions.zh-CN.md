@@ -96,7 +96,7 @@
 | 窗口选择界面 | 仿照常见的屏幕共享选择框，仍用 tkinter：「应用」页（每个软件一张缩略图，多选 → 白名单）、「整个屏幕」页（每块显示器一张缩略图或「全部」→ 黑名单，存 `monitor`）、「屏蔽」页（黑名单里的软件）。保存时看停在哪一页。缩略图：窗口用 `PrintWindow`，显示器用 mss，先涂黑再缩小，用 OpenCV 编成 PNG；屏蔽的软件根本不截、显示黑图。配置文件只改 `mode`、`apps`、`monitor`；命令行 `--monitor` 优先，存的显示器不在了就看全部 | 一眼看出选的是什么，长标题不再被截掉；不加新依赖；预览也遵守黑名单 |
 | 应用商店应用的程序名 | 程序名是 `applicationframehost.exe` 的窗口（系统设置、计算器等），改用外框里 `Windows.UI.Core.CoreWindow` 子窗口所属的程序（如 `systemsettings.exe`）。找不到（应用被挂起）时还是 `applicationframehost.exe` | 不然黑名单里写 `systemsettings.exe` 屏蔽不掉，写 `applicationframehost.exe` 又会把所有这类应用一起屏蔽 |
 
-## v0.5 的决定（进行中）
+## v0.5 的决定
 
 | 主题 | 决定 | 原因 |
 |---|---|---|
