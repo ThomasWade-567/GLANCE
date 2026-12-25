@@ -6,13 +6,15 @@
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-from glance import gui, i18n
+from glance import gui, i18n, selection
 from glance.__main__ import max_fps
+from glance.mcp import McpPlugin
 from glance.plugins import DEFAULT_PLUGINS
 from glance.selection import ALLOW, DENY
 
@@ -66,6 +68,121 @@ def test_log_off_turns_every_log_off_and_defaults_stay_clean():
     config = {"plugins": [{"name": "builtin:logfile"}, {"name": "builtin:logfile", "options": {"format": "jsonl"}}]}
     gui.set_feature(config, "log", False)
     assert not any(p["enabled"] for p in config["plugins"])
+
+
+def test_push_switch_keeps_tuning_and_ai_access():
+    config = {"plugins": [{"name": "builtin:mcp", "enabled": True, "options": {"push": {"settle_s": 9}, "look_back_s": 10}}]}
+    assert gui.feature_on(config, gui.PUSH)
+    gui.set_feature(config, gui.PUSH, False)
+    assert not gui.feature_on(config, gui.PUSH) and not McpPlugin(config["plugins"][0]["options"], Path("x")).push_state
+    gui.set_feature(config, gui.PUSH, True)
+    assert McpPlugin(config["plugins"][0]["options"], Path("x")).push_state
+    assert config["plugins"][0]["options"]["push"]["settle_s"] == 9 and gui.look_back(config) == 10
+    config = {"plugins": []}
+    gui.set_feature(config, gui.PUSH, True)
+    assert gui.feature_on(config, gui.PUSH) and not gui.feature_on(config, "mcp")
+    gui.set_feature(config, gui.PUSH, False)
+    assert not McpPlugin(config["plugins"][0]["options"], Path("x")).push_state
+
+
+def test_to_front_does_not_stay_on_top():
+    calls = []
+
+    class User32:
+        def SetWindowPos(self, hwnd, after, x, y, w, h, flags):
+            calls.append((hwnd.value, gui.ctypes.c_ssize_t(after.value).value, flags))
+
+        def SetForegroundWindow(self, hwnd):
+            calls.append(hwnd.value)
+
+    gui.to_front(7, User32())
+    assert calls == [(7, -1, 0x13), (7, -2, 0x13), 7]  # 置顶后马上取消，再要焦点
+
+
+def test_one_start_file():
+    root = Path(gui.__file__).resolve().parents[1]
+    # 更新后重启、提示里写到的启动文件都要真的在，而且不再指向旧的 gui.bat
+    named = {n for f in (root / "glance").glob("*.py") for n in re.findall(r"[\w-]+\.bat", f.read_text(encoding="utf-8"))}
+    assert "start.bat" in named and "gui.bat" not in named
+    assert all((root / n).exists() for n in named)
+    start = (root / "start.bat").read_text(encoding="utf-8")
+    assert 'if "%~1"=="" goto gui' in start  # 双击 = 图形界面
+    assert '-m glance %*' in start  # 带参数（--console 等）= 黑窗口
+    # 0.6.0 更新完是用 gui.bat 重启的，删掉它旧用户就起不来
+    assert 'start.bat" gui' in (root / "gui.bat").read_text(encoding="utf-8")
+
+
+def test_picking_again_in_the_other_mode_keeps_the_hidden_apps():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "glance-config.json"
+        selection.save(selection.Selection(DENY, ["chat.exe"]), path)
+        selection.save(selection.Selection(ALLOW, ["game.exe"]), path)
+        config = selection.read_config(path)
+        assert gui.app_lists(config) == {ALLOW: ["game.exe"], DENY: ["chat.exe"]}
+
+
+def test_ai_auto_shows_who_is_connected_and_never_changes_the_config():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "glance-config.json"
+        config = {"mode": "deny", "apps": ["chat.exe"], "preset": "game", "plugins": [{"name": "builtin:mcp", "enabled": True}]}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        e = engine(CHILD.replace("gone.wait", 'send({"type": "features", "ai": ["Claude Code"], "on": ["objects"], "ts": 3})\ngone.wait'))
+        api = gui.Api(e, path)
+        assert (api.state()["auto"], api.state()["ai"]) == (True, [])
+        api.toggle()
+        assert until(lambda: api.state()["ai"])
+        s = api.state()
+        assert (s["ai"], s["ai_on"], s["features"]["objects"]) == (["Claude Code"], ["objects"], False)
+        assert json.loads(path.read_text(encoding="utf-8")) == config
+        assert not any("Claude Code" in r["text"] for r in s["recent"])
+        api.toggle()
+        assert until(lambda: e.status == gui.OFF) and api.state()["ai"] == []
+        s = api.set_auto(False)
+        assert s["auto"] is False and s["apps"] == ["chat.exe"] and json.loads(path.read_text(encoding="utf-8"))["ai_auto"] is False
+        e.close()
+
+
+def test_config_file_busy_for_a_moment():
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "glance-config.json"
+        gui.write_config({"mode": "deny", "apps": ["chat.exe"]}, path)
+        real, fails = os.replace, [3]
+
+        def busy(a, b):
+            if fails[0]:
+                fails[0] -= 1
+                raise PermissionError(5, "Access is denied")
+            real(a, b)
+
+        try:
+            os.replace = busy
+            gui.write_config({"mode": "deny", "apps": ["bank.exe"]}, path)
+            assert selection.read_config(path)["apps"] == ["bank.exe"]
+            fails[0] = 1000
+            try:
+                gui.write_config({}, path)
+                raise AssertionError("should fail")
+            except PermissionError:
+                pass
+        finally:
+            os.replace = real
+        assert selection.read_config(path)["apps"] == ["bank.exe"]  # 存不进去时原来的还在
+
+
+def test_unreadable_config_is_not_taken_for_empty():
+    class Locked(type(Path())):
+        def read_text(self, *a, **k):
+            raise PermissionError(5, "Access is denied")
+
+        def exists(self, *a, **k):
+            return False
+
+    for read in (selection.read_config, selection.load):
+        try:
+            read(Locked("glance-config.json"))
+            raise AssertionError("should fail")
+        except PermissionError:
+            pass
 
 
 def test_switching_mode_keeps_both_lists():

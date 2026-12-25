@@ -8,7 +8,7 @@ A source-available, local-first framework for real-time screen perception.
 
 GLANCE continuously watches your computer screen. Small models and classic algorithms detect "what changed" locally, and a large model steps in only when deeper understanding or a response is needed. Developers will be able to build all kinds of visual AI assistants on top of it through plugins.
 
-> **Status: v0.6 done, v0.7 in progress.** GLANCE is a Windows tool that captures up to 60 frames per second while the screen moves, writes down new text and the icons you choose, and sends everything it notices as structured events to [plugins](#plugins). Optionally it connects a vision model (local Ollama by default) that answers by rules you write, keeps track of the "current scene", and answers [your questions](#current-scene-and-questions-builtinscene-glance-ask) any time.
+> **Status: v0.6.5 done, v0.7 in progress.** GLANCE is a Windows tool that captures up to 60 frames per second while the screen moves, writes down new text and the icons you choose, and sends everything it notices as structured events to [plugins](#plugins). Optionally it connects a vision model (local Ollama by default) that answers by rules you write, keeps track of the "current scene", and answers [your questions](#current-scene-and-questions-builtinscene-glance-ask) any time.
 
 > **GLANCE is not provided for cheating.** Don't use it to gain an unfair advantage in games against other people; see [Statement of use](#statement-of-use).
 
@@ -65,16 +65,18 @@ cd %USERPROFILE%\Desktop
 git clone https://github.com/ThomasWade-567/glance.git
 ```
 
-**For programmers: install as a Python package.** Each [release](https://github.com/ThomasWade-567/glance/releases) has a `.whl` file. Download it, then run `pip install glance-0.6.0-py3-none-any.whl`. After that, the `glance` command works the same as `python -m glance`.
+**For programmers: install as a Python package.** Each [release](https://github.com/ThomasWade-567/glance/releases) has a `.whl` file. Download it, then run `pip install glance-0.6.5-py3-none-any.whl`. After that, the `glance` command works the same as `python -m glance`.
 
 ## Use
 
 Open the `glance` folder and **double-click `start.bat`**.
 
-- **The first time**, it creates a private Python environment (a `.venv` folder) and installs the libraries GLANCE needs. This takes a few minutes and needs internet. Then GLANCE downloads its OCR models (tens of MB). After that it works offline.
+- **The first time**, it creates a private Python environment (a `.venv` folder) and installs the libraries GLANCE needs. This takes a few minutes and needs internet; a black window shows the progress and closes by itself. Then the [GLANCE window](#the-window-gui) opens. After that it works offline.
 - **Later times**, it starts within a few seconds. If `requirements.txt` changes (for example after `git pull`), `start.bat` installs the new libraries by itself.
-- Once you see `Started watching the screen`, open any window with text, such as Notepad or a web page. New text appears in the black window.
-- To stop, press `Ctrl + C` or just close the window. Everything already printed is in the log file.
+- Choose what to watch, then open any window with text, such as Notepad or a web page. The last few things GLANCE saw appear on Home.
+- To stop, press pause on Home, or right-click the eye icon next to the clock and quit.
+
+**To see all the text live in a black window**, open a command line in the `glance` folder (click the folder's address bar, type `cmd`, press Enter) and run `start.bat --console`. Once you see `Started watching the screen`, new text appears there. To stop, press `Ctrl + C` or close the window. Everything already printed is in the log file.
 
 <details>
 <summary>Prefer the command line?</summary>
@@ -84,20 +86,23 @@ cd glance
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-python -m glance
+python -m glance gui    # the window
+python -m glance        # the black window
 ```
 
 </details>
 
-Tip: move the GLANCE window to a corner or another screen, or hide it with the deny list (it is `cmd.exe` or `WindowsTerminal.exe`). GLANCE already skips its own output lines, but keeping it out of view saves work.
+When run in a black window, GLANCE doesn't watch that window, so it never reads its own output. Your other terminal windows are watched as usual. Other tabs in the same Windows Terminal window are left out too; put them in a separate window if GLANCE should see them. In a terminal inside an editor (such as VS Code), GLANCE can't tell which window is its own: it says so at start and only skips the lines it printed, so some may slip through. The GLANCE window (`start.bat` without options) has no black window at all.
 
 ## The window (GUI)
 
-New in v0.6. **Double-click `gui.bat`** (or run `python -m glance gui`); no black console window. The first run installs what it needs.
+**Double-click `start.bat`** (or run `python -m glance gui`). From v0.6.5 this is the only file you need to start GLANCE: `gui.bat` from v0.6.0 does the same and only stays so that old shortcuts and updates keep working. `start.bat` hides it.
 
-- **Home**: start and pause, how much of the PC GLANCE uses, everyday / full power, and the last few things it saw (kept in memory only).
+- **Home**: start and pause, the AI Auto switch, how much of the PC GLANCE uses, and the last few things it saw (kept in memory only).
+- **AI Auto** (v0.6.5, on Home and in the tray icon's right-click menu): a connected AI turns recognition features on and off as it needs them, and Home shows which ones are on. See [below](#ai-auto).
 - **What to watch**: when watching the whole screen, click an app to hide it; or switch to watching only chosen apps. Each mode keeps its own list, so switching back and forth loses nothing.
-- **Features**: switches for the common features, that is `uia`, `builtin:objects`, `builtin:motion`, `builtin:mcp` and `builtin:logfile` in `glance-config.json`. Only on/off changes; your other options stay as they are. Everything else is still set in the config file.
+- **Advanced**: everyday / full power, and switches for the common features, that is `uia`, `builtin:objects`, `builtin:motion`, `builtin:mcp`, `builtin:memory` and `builtin:logfile` in `glance-config.json`, plus "Tell the AI about changes" (the `push` option of `builtin:mcp`). Only on/off changes; your other options stay as they are. Everything else is still set in the config file.
+- **Labels** (v0.6.5): pick a label group per app (built in: video, web page, game; or your own), and the text GLANCE reads is marked with what it is, e.g. `[subtitle]`, `[live comment]`, `[heading]`. A browser can use different groups by window title. Labels come from position, size, movement and the kind of control, not from a model; when unsure, text stays unmarked. For groups made for moving pictures (video, game) GLANCE also reads the app's window about every 0.7 s while it plays, because subtitles and sliding comments are otherwise mostly missed; this uses more CPU. In the config: `tag_apps` and `tag_sets`, see `glance/tags.py`.
 - **The eye icon next to the clock**: open eye = watching, closed eye = paused, exclamation mark = something went wrong. Right-click for pause, full power and quit. By default × only puts the window in the tray and GLANCE keeps watching.
 - **Settings**: start with Windows, whether closing the window keeps GLANCE in the tray or quits, appearance, language, highest capture rate (`max_fps` in the config), how far back the AI can look, opening the logs and the config file, updates.
 
@@ -105,9 +110,21 @@ New in v0.6. **Double-click `gui.bat`** (or run `python -m glance gui`); no blac
 
 Pausing really stops the process that watches the screen, so an AI can't ask it anything either. Changing a setting restarts that process, which takes a few seconds. GLANCE can't see its own window, and with it any other program run by `pythonw.exe`. Needs WebView2, which is part of Windows 11 and present on most Windows 10 PCs.
 
+### AI Auto
+
+On by default. It does something only once AI access is on and an AI is connected.
+
+- **On, with an AI connected**: the AI turns features on when a task needs them and off again afterwards (the `features` tool). Home shows which AI is connected and what is on now. Takes effect without a restart, so a running `watch` is kept.
+- **On, but no AI connected**: GLANCE runs with what you chose under Advanced. The same happens again once the AI leaves; noticing that takes up to about 40 seconds.
+- **Off**: always what you chose under Advanced. The AI can't change anything.
+- **What the AI can change**: reading from apps, object recognition, walking and turning. Nothing else: hidden apps, AI access, telling the AI about changes, long-term memory, the log and full power are yours alone.
+- The AI's choice is kept in memory only and never written to your settings. Changing a setting yourself restarts the watching process, which starts again from your own choice.
+- The first time object recognition is turned on, by you or by the AI, its model is downloaded.
+- In the config: `"ai_auto": false` turns it off.
+
 ## Choose which windows to watch
 
-The first time GLANCE starts, a window titled `Choose what to watch` opens (from v0.4 it works like a typical screen share picker). It has three pages:
+In the GLANCE window, this is the "What to watch" page. In the black window (`start.bat --console`), the first time GLANCE starts, a window titled `Choose what to watch` opens (from v0.4 it works like a typical screen share picker). It has three pages:
 
 - **Applications**: a thumbnail for each open app, with its program name (for example `chrome.exe`) and window title. Click the apps to watch (one or more). This is **allow mode**: GLANCE captures only the chosen apps' own windows, never the whole screen. Anything drawn on top of them (Start menu, chat-app overlay, pop-ups) is never seen, and a chosen window that is partly covered is still read in full.
 - **Entire screen**: a thumbnail for each monitor. Click one, or "all monitors". This is **deny mode**: the whole screen is read, except the apps chosen on the Hide page, which are blacked out. With a single monitor there is only one thumbnail.
@@ -176,10 +193,11 @@ The same text is reported at most once per 60 seconds, ignoring spaces (change t
 
 ## Options
 
-Add these after `start.bat` (from a command line) or `python -m glance`:
+Add these after `start.bat` (from a command line) or `python -m glance`. With any of them, `start.bat` runs in the black window:
 
 | Option | What it does |
 |---|---|
+| `--console` | Run in the black window with the live text and no other changes (`start.bat` alone opens the GLANCE window) |
 | `--pick` | Choose the windows to watch or hide again |
 | `--monitor 0` | Watch all monitors (default: the monitor chosen in the picker, which is all unless you chose one) |
 | `--monitor 1` | Watch only the main screen; `2` the second, and so on |
@@ -336,7 +354,8 @@ OCR is the step that uses the most CPU. You can tune it in `glance-config.json`:
 | `"ocr_min_side"` | Before finding text, enlarge the area so its short side is at least this many pixels. Default `0` = don't enlarge; `736` is the v0.3 behavior. Changed areas are often thin strips, and enlarging makes them very wide, which is the slowest part, and in tests it did not make small Chinese text more accurate |
 | `"ocr"` | `"full"` (default): read every changed area; `"rules"`: only run the `ocr` rules in rule packs (for games where only fixed spots matter); `"off"`: no OCR at all |
 | `"ocr_reread"` | Lines read with confidence below this are cropped from the image, enlarged 2x and read once more; the better-scored reading wins (text and score together). Default `0.8`; `0` = off. At most 5 lines per OCR pass |
-| `"ocr_confirm"` | A new line of text is reported only after it is seen in this many OCR rounds in a row (same text, about the same place), so text that flashes by for one round (mid-animation misreads) is dropped. A round counts if the area is read again, or if the line's pixels in the newest frame are still exactly the same (still text is reported about 0.1 s later). Default `2`; `1` = off |
+| `"ocr_confirm"` | A new line of text is reported only after it is seen in this many OCR rounds in a row (same text, about the same place), so text that flashes by for one round (mid-animation misreads) is dropped. A picture that has settled counts as two rounds in one read; one that is still moving (video, games) is read again 0.1 s later. Default `2`; `1` = off |
+| `"ocr_device"` | `"auto"` (default): read text on the GPU after `gpu.bat`, which is much faster; `"cpu"`: processor only, leaving the GPU to games |
 
 Also, an area that is exactly the same as one read recently (for example when switching back and forth between windows) is not read again; the earlier result is reused.
 
@@ -458,6 +477,7 @@ Keep the `ctx` passed to `setup(ctx)` to use it later in `on_event` (new in v0.3
 | `ctx.recent("text", 30)` | Events of one type from the last 30 seconds (the bus keeps 5 minutes) | Works |
 | `ctx.now()` | The current time | Time of the event being replayed |
 | `ctx.grab(bbox=[x, y, w, h])` | Part of the latest frame (numpy array, BGR, hidden windows already black). Also `screen=1` or `window_at=(x, y)` | Returns `None` |
+| `ctx.windows()` | The windows in the latest frame, topmost first: `id`, `app`, `title`, `rect`, `minimized`; hidden apps have `seen: False` and no name or title | Returns `[]` |
 | `ctx.scene()` | The latest "current scene" (the last `scene` event, see `builtin:scene`); `None` until there is one | Usually `None` |
 
 [`plugins/example_keyword.py`](plugins/example_keyword.py) is a complete, commented example: it prints a line when a keyword appears, with a cooldown so it doesn't repeat.
@@ -622,14 +642,14 @@ New in v0.5, the first step toward understanding pictures without text. A local 
 - Known weak spots: very small things are still missed; COCO has only 80 classes and most game things are not among them.
 - Dark or stylized game scenes are unreliable: in a dark single-player game with a cat as the hero, only 6 of 28 clear pictures were called `cat`, 11 were called another animal; in a brightly lit driving game 94 of 108 boxes were right. A larger model or `recheck` did not help.
 - A `tv` or `laptop` covering 30% of the screen or more is dropped: it is nearly always a browser or player window.
-- At most one event every `min_gap_s` seconds (default 5, `0` = no limit); changes in between are merged, and things that came and went are not mentioned. Bags left unattended or taken don't wait.
+- At most one event every `min_gap_s` seconds (default 5, `0` = no limit); changes in between are merged, and things that came and went are not mentioned. Bags left unattended or taken don't wait. A kind of object that has just appeared only waits for its own last report, not for other objects, so something visible for only a second or two still gets reported.
 - A change must be seen `confirm` times in a row (default 2) to count. No model run while the picture is still; hidden windows are blacked out first.
-- **On the GPU (optional, 7-9× faster)**: close GLANCE and double-click `gpu.bat`; it swaps onnxruntime in `.venv` for its GPU build (DirectML: NVIDIA, AMD or Intel). `gpu.bat off` switches back. `builtin:labels` uses the GPU too, and a model the GPU can't run falls back to the CPU. Measured on an RTX 3090: one tiled look went from 383 ms to 49 ms, using about 270 MB more video memory (about 650 MB with SigLIP). At full power (`start-full.bat`) the GPU does 5 looks a second with changes confirmed by time, see Tracking (2 looks a second with naming/recheck); your own `every_s` and `confirm` win. The GPU build is an older version, and text recognition stays on the CPU, about 6% slower.
+- **On the GPU (optional, 7-9× faster)**: close GLANCE and double-click `gpu.bat`; it swaps onnxruntime in `.venv` for its GPU build (DirectML: NVIDIA, AMD or Intel). `gpu.bat off` switches back. `builtin:labels` uses the GPU too, and a model the GPU can't run falls back to the CPU. Measured on an RTX 3090: one tiled look went from 383 ms to 49 ms, using about 270 MB more video memory (about 650 MB with SigLIP). At full power (`start-full.bat`) the GPU does 5 looks a second with changes confirmed by time, see Tracking (2 looks a second with naming/recheck); your own `every_s` and `confirm` win. The GPU build is an older version of onnxruntime. Text recognition uses the GPU too (`"ocr_device": "cpu"` turns that off).
 - Options: `tiles` (default 2), `min_score` (default 0.5), `classes` (only these, e.g. `["cat", "dog"]`), `apps`, `every_s` (default 1 on the CPU, 0.2 on the GPU at full power), `confirm`, `min_change`, `device`, `threads`, `model_dir`, `download`.
 
 **Try it on screenshots first**: `.venv\Scripts\python -m glance object-test shot1.png shot2.png` (optionally `--model small`, `--min-score 0.3`, `--tiles 1`, `--recheck`, `--people`; it uses the `builtin:objects` options from `glance-config.json`, e.g. `names`) prints what it found, confidence, box and time.
 
-**Naming boxes and dropping false boxes (SigLIP 2, optional)**: the detector only knows 80 everyday classes and sometimes puts a box like "tv" over a whole window. With `names` (same format as `builtin:labels`' `labels`) or `"recheck": true`, every box is looked at again by the local SigLIP 2 model (the same files as `builtin:labels`, about 690 MB, downloaded on first use):
+**Naming boxes and dropping false boxes (SigLIP 2, optional)**: the detector only knows 80 everyday classes and sometimes puts a box like "tv" over a whole window. With `names` (same format as `builtin:labels`' `labels`) or `"recheck": true`, every box is looked at again by the local SigLIP 2 model (the same files as `builtin:labels`, about 690 MB, downloaded on first use). With neither, `recheck` turns itself on when the detector runs on the GPU at daily power; `"recheck": false` turns it off. On our recorded everyday clips it roughly halved the wrong objects (11 to 4-7 per run) without losing right ones, for 400-700 MB more video memory. On the CPU and at full power it stays off unless you ask for it:
 
 ```json
 {"name": "builtin:objects", "enabled": true, "options": {"names": [
@@ -698,16 +718,16 @@ New in v0.5. About 30 times a second GLANCE looks at the screen with the foregro
 
 ## Read-only MCP interface (`builtin:mcp`, `glance mcp`)
 
-New in v0.5. Lets AI assistants such as Claude ask GLANCE for **text** while operating your PC, instead of taking screenshot after screenshot: a screenshot costs one to two thousand tokens, the same information as text usually a few hundred. Read-only: the assistant can only look; it can't click, type or change settings through it. Off by default.
+New in v0.5. Lets AI assistants such as Claude ask GLANCE for **text** while operating your PC, instead of taking screenshot after screenshot: a screenshot costs one to two thousand tokens, the same information as text usually a few hundred. Read-only: the assistant can only look; it can't click, type or change your settings through it; while [AI Auto](#ai-auto) is on it can turn three recognition features on and off for as long as it is connected. Off by default.
 
 1. Add `{"name": "builtin:mcp", "enabled": true}` to `plugins` in `glance-config.json` and start GLANCE as usual. It opens a random port on `127.0.0.1` only; the port and a one-time token go in `logs\glance-mcp.json`, deleted when GLANCE exits.
 2. Add GLANCE to your assistant. Claude Code (in PowerShell, with your glance folder's path):
 
 ```
-claude mcp add -s user glance -- "C:\your\path\glance\.venv\Scripts\python.exe" -P -m glance mcp
+claude mcp add -s user glance -- "C:\your\path\glance\.venv\Scripts\python.exe" "C:\your\path\glance\run.py" mcp
 ```
 
-`-s user` makes it available in every Claude Code session on this PC (remove with `claude mcp remove -s user glance`). Keep `-P`: Claude Code often starts it from the folder above glance, and without `-P` Python takes the glance folder there for an empty package and fails at start. Quote the path if it has spaces.
+`-s user` makes it available in every Claude Code session on this PC (remove with `claude mcp remove -s user glance`). `run.py` works from whatever folder the assistant starts it in. Keep the quotes if the path has spaces.
 
 It reads `logs\glance-mcp.json` in the glance folder by default; if GLANCE runs with another `--log-dir`, add the same `--log-dir` at the end.
 
@@ -723,6 +743,10 @@ Tools the assistant gets:
 | `verify` | Checks a claim right now and answers yes / no / unsure with the evidence: `text` should be on screen (`gone: true`: should not be; `state`, e.g. `on`: a control's state must match). Uses only exact sources: the window title, UI Automation controls (with their age) and a fresh OCR of the foreground window; low-confidence OCR lines only give unsure, model guesses are never used. Assistants use it before saying a step is done |
 | `look_at` | Returns a **picture** of one area the assistant points at: `x`, `y` is its center (the coordinates other tools return), `width` / `height` its size (default 480×360). It is cut from the full-resolution frame, small areas enlarged up to 4×, long side at most 1024, with what the `builtin:objects` detector recognizes in it (`(detector guess)`, may be wrong; without that plugin only the picture). For things text can't describe: small, far away, no words on them |
 | `look_back` | Shows what just happened: up to 6 moments of the last `seconds` (default 10, max 30), each labelled with its age, in one **picture**; the whole screen, or only the area around `x`, `y`. `look_at` with `seconds_ago` then looks closely at one of them |
+| `watch` | Keeps an eye on an area or an app for minutes or hours and tells the AI once when some text appears or disappears: [Watching for something](#watching-for-something-watch) |
+| `features` | Shows which recognition features are on, or turns reading from apps, object recognition, and walking and turning on or off (needs [AI Auto](#ai-auto) on) |
+| `watches` | Lists what is being watched and what already happened, or cancels one (`cancel`) |
+| `search_history` | Searches text that was on screen hours or days ago (needs [long-term memory](#long-term-memory-builtinmemory) on): any of `words` matches, optionally limited by time (`since`, `until`), program (`app`) and kind (`types`). Returns when, in which app and window, and the text |
 
 - **`look_at` and `look_back` send pictures to the assistant**, and so to the model behind it (Claude in the cloud, for example); every other tool sends text only. Only the area asked for, only when the assistant calls it, and nothing is saved to disk. People are reported only while a program in `people_apps` is in front, and only inside its window; the picture itself shows whatever is on screen there.
 - For looking back, GLANCE keeps one frame per second (none while the picture is still) for at most 30 s, **in memory only**, gone when GLANCE exits; roughly 20-40 MB on a 2560×1440 screen. In the `builtin:mcp` `options`, `"look_back_s": 10` keeps less, `0` turns it off.
@@ -730,9 +754,42 @@ Tools the assistant gets:
 - With `builtin:mcp` on, GLANCE generates a `frame_change` event for every settled changed area (for `wait_for`; not written to logs).
 - Other programs on the same PC can't connect without the token, and other computers can't connect at all.
 
+### Long-term memory (`builtin:memory`)
+
+New in v0.6.5, off by default. With it on, the AI can answer "what was that error I saw this morning?" or "which pages was I reading yesterday afternoon?". Turn on "Long-term memory" under Advanced in the graphical interface, or add this to `plugins` (`builtin:mcp` must be on too):
+
+```json
+{"name": "builtin:memory", "enabled": true, "options": {"days": 30, "max_mb": 200}}
+```
+
+- It keeps the text that was read, window titles, and what models and rules said, with the time, app and window. **No pictures.** Everything is in one file, `logs\memory.db`, on this PC only; the file is not encrypted, so anyone who can open your folder can read it.
+- Anything older than `days` is deleted, and above `max_mb` the oldest goes first. To clear it all, close GLANCE and delete the file.
+- The same text seen again within 10 minutes is one entry, with its start, end and count.
+- Codes and passwords are masked before they are stored and again in search results. For an app hidden later, what was remembered before is no longer given to the AI, but stays in the file.
+- The lines the AI finds go to the model behind it. Only what is seen after turning it on is remembered; older `.log` files are not searched.
+
+### Watching for something (`watch`)
+
+New in v0.6.5. Tell the AI "keep an eye on this and tell me when the download is done". It hands the job to GLANCE with `watch`, goes on with other things, and is told once when it happens.
+
+- What it can watch: any of the given `words` **appears**, or with `gone: true` none of them is visible any more, in one area (`x`, `y`, `width`, `height`; follows the window when it moves) or in all visible windows of one program (`app`, optionally only while the window title contains `title`). A progress bar without words can't be watched.
+- It would rather miss than be wrong: only confidently read, whole matching words count ("incomplete" is not "complete"), and a second look 1.5 s later must agree. Text in windows lying on top doesn't count. "Disappeared" only counts while the window is fully visible and still shows the same page. It also disappears when a download fails or is cancelled, so the alert tells the AI to look before reporting success.
+- **The window must stay visible.** While it is minimized or covered, GLANCE can't see it and waits; `watches` says so. If the window is closed, or an area can't be found again because the window changed size, the AI is told that it was *not* seen.
+- At most 5 at a time; each gives up after `minutes` (default 120, at most 1440) and says so. They are kept in memory only: closing GLANCE forgets them.
+- Nothing is read again while the picture doesn't change. A small area costs almost nothing; a big, constantly changing window takes longer to read, so it is read less often and the alert can come tens of seconds late.
+- The alert holds the words, the place, the window title and the goal the AI wrote, not the other text on screen.
+
+How the alert reaches the AI depends on the assistant:
+
+| Assistant | How |
+|---|---|
+| Claude Code in a terminal, started with the channels flag (below) | The message arrives by itself |
+| Claude Code without that flag, or another assistant that can run a command in the background and is woken when it exits | `watch` gives it a command to run in the background (`python -m glance watch-wait <number>`), which exits when the watch ends |
+| Assistants that can do neither | They can't be woken. They see the result with `watches` the next time you write to them |
+
 ### Pushing state changes
 
-Without the AI having to ask: when the foreground app, window title, screen label (`builtin:labels`) or walking/stopping (`builtin:motion`) changes, GLANCE pushes one line to the AI, e.g. `now: game.exe — Block Game (was explorer.exe) | looks like (guess): game`, `moving: forward`, `stopped moving`. No model, no GPU.
+Off by default since v0.6.5, so that the AI only hears about what it was asked to watch; turn it on with `"push": true` in the `options` of `builtin:mcp`. Then, without the AI having to ask: when the foreground app, window title, screen label (`builtin:labels`) or walking/stopping (`builtin:motion`) changes, GLANCE pushes one line to the AI, e.g. `now: game.exe — Block Game (was explorer.exe) | looks like (guess): game`, `moving: forward`, `stopped moving`. No model, no GPU.
 
 - Claude Code only receives them when started like this (pushing uses Claude Code's channels feature, still a research preview, where self-made channels need this flag; it asks once at start, pick "I am using this for local development"):
 
@@ -741,14 +798,14 @@ claude --dangerously-load-development-channels server:glance
 ```
 
 - In Claude they arrive as `<channel source="glance" kind="state">…</channel>`. Each push makes Claude take a turn (uses quota), so a change must hold for 2 s before it is pushed, pushes are at least 5 s apart with changes in between merged into one, switching away and back again isn't pushed, and screen labels below 60% confidence don't count as a change. On connecting, the current state is pushed once (`current state: …`).
-- Assistants without channels: call `wait_for` with `types` `["state"]` to wait for the next state change. Pushes are also written to the log as `state` events and shown in the console as "State changed: …".
-- Tune or turn off (in the `builtin:mcp` line):
+- Assistants without channels: call `wait_for` with `types` `["state"]` to wait for the next state change; this works with pushing off too. State changes are also written to the log as `state` events and shown in the console as "State changed: …".
+- Turn on and tune (in the `builtin:mcp` line):
 
 ```json
 {"name": "builtin:mcp", "enabled": true, "options": {"push": {"settle_s": 2, "min_gap_s": 5, "title": true, "label_min_score": 0.6, "controls": true}}}
 ```
 
-`settle_s`: seconds a change must hold; `min_gap_s`: minimum seconds between pushes; `title`: whether window-title changes count (browsers change it per tab, some apps change it all the time); `label_min_score`: minimum screen-label confidence to count as a change; `controls`: whether flipping a switch, check box or radio button is pushed (needs UIA on; controls seen for the first time aren't pushed), e.g. `Bluetooth: off (was on)`. `"push": false` turns it off.
+`settle_s`: seconds a change must hold; `min_gap_s`: minimum seconds between pushes; `title`: whether window-title changes count (browsers change it per tab, some apps change it all the time); `label_min_score`: minimum screen-label confidence to count as a change; `controls`: whether flipping a switch, check box or radio button is pushed (needs UIA on; controls seen for the first time aren't pushed), e.g. `Bluetooth: off (was on)`. `"push": true` uses the defaults; `false` also stops the `state` events that `wait_for` and the log get.
 
 ## Replay
 
@@ -771,7 +828,7 @@ To record a file, turn on `builtin:logfile` with `"format": "jsonl"` (see above)
 
 ## Privacy and fair play
 
-- **By default everything stays on your computer.** Capturing, change detection, OCR and icon recognition all run locally, and by default nothing is sent over the network. The only network use is installing libraries and downloading the OCR models on the first run, and any cloud model you turn on yourself.
+- **By default everything stays on your computer.** Capturing, change detection, OCR and icon recognition all run locally, and by default nothing is sent over the network. The only network use is installing libraries, downloading the recognition models when you or the AI first turn them on (the OCR models come with the libraries), the daily update check on GitHub (can be turned off), and any cloud model you turn on yourself.
 - **The model is off by default, and local by default.** `builtin:model` and `builtin:scene` are off by default; when on, they use local Ollama by default, so data stays on this PC. With a cloud model, GLANCE says at start which server the screen text (and screenshots) will go to; API keys are read only from environment variables, never from the config file; calls and spending per day are capped.
 - **What you don't allow is never read.** In allow mode only the chosen windows are captured; in deny mode the hidden windows are painted black right after capture (parts covered by opaque windows aren't visible on screen anyway), before change detection, OCR or icon recognition. Screenshots given to plugins and models are the blacked-out ones. Alt+Tab, Task View and taskbar thumbnails, which show hidden windows' titles and previews, are blacked out too.
 - **UIA reading is off by default.** When on, it reads only visible controls in the foreground window, never apps on the deny list and never password boxes (see [UIA reading](#uia-reading-read-text-from-normal-apps)).
@@ -779,6 +836,10 @@ To record a file, turn on `builtin:logfile` with `"format": "jsonl"` (see above)
 - **Fair play.** GLANCE may show public game information, the kind anyone can look up on a wiki. GLANCE does not have, and will not accept, features, icon packs or plugins that control the mouse or keyboard, detect enemies and point out where they are, or otherwise react in a match on the player's behalf.
 - **`glance ask` is local only.** It listens on `127.0.0.1` only and needs a one-time token, so other computers on your network can't reach it.
 - **Plugins run with your rights.** GLANCE does not sandbox plugins: a plugin can do anything a Python program can, including network access. Only add plugins you trust.
+- **Codes, passwords, keys, card and ID numbers in text are masked.** Verification codes, whatever follows "Password:", API keys, tokens, bank card numbers, CVV, bank account numbers, ID card, passport and social security numbers and the like become `●●●●●●` before text is logged, shown, or given to plugins or an AI (including every text result over MCP). Always on, nothing to set up. It works by rules, so it misses some and occasionally hides too much:
+  - **Pictures are not masked.** Codes stay visible in the pictures `look_at` and `look_back` send to the AI, and in what vision models see. Put apps the AI must not see on the deny list.
+  - Numbers with no "verification code" wording nearby (in an authenticator app, only 6-digit codes next to a well-known service name such as GitHub or Google are masked), passwords with nothing marking them or shown as letters only, wallet recovery phrases, and text OCR misreads can slip through. Phone numbers, email addresses and card expiry dates are not masked. For banking, payment and password manager apps, the deny list is safer.
+  - Logs written earlier are not changed; delete them if you don't want to keep them.
 - **Your logs are yours.** Logs may contain whatever text was on your screen (messages, emails). They are plain files in the `logs` folder; delete them whenever you like.
 
 ## Known limitations
@@ -788,11 +849,12 @@ To record a file, turn on `builtin:logfile` with `"format": "jsonl"` (see above)
 - **Icons only match the pictures you give.** Icon recognition compares pixels, so an icon that changes color, animates or changes size a lot won't match; other picture changes aren't reported (a vision model can cover them).
 - **Not instant.** A region is read only after it stops changing (about 0.15 s), and OCR takes from a fraction of a second to a few seconds per region (bigger regions take longer), so text usually appears about a second late. A region that never stops changing (video, games) is read at most once every 2 seconds. OCR is the slowest step.
 - **Vision models make mistakes.** They misread small text, mix up content from several windows, and sometimes invent details. Trust the text on screen for anything important.
+- **Changes that are only a number are often not reported.** When just the digits in a line change (a counter, a progress figure), only that small area is read again, and most bare numbers are left out on purpose.
 - **OCR is not perfect.** Small, stylized or low-contrast text may be misread or missed. Two desktop icon names next to each other are sometimes joined into one line.
 - **Allow mode:** minimized windows can't be read. On Windows 10 the chosen windows get a yellow border (required by Windows Graphics Capture; turned off on Windows 11).
 - **HDR screens** may capture washed out, which hurts recognition.
 - **CPU use** goes up while a lot is changing (fast scrolling, busy chats, video). `--max-fps 30` or `--interval 1` helps.
-- **First run needs internet** to install libraries and download the OCR models.
+- **First run needs internet** to install the libraries (the OCR models come with them). Turning on object recognition for the first time downloads about 110 MB more, or about 800 MB with the GPU build.
 
 ## Architecture: a cost funnel
 
@@ -802,7 +864,7 @@ The more expensive a step is, the less often it runs:
 |---|---|---|---|
 | 1. Capture | Grab the screen, black out hidden windows at once | Very low (a few ms) | 2 fps while still, up to 60 fps while moving |
 | 2. Change detection | Compare a downscaled frame with the previous one in small squares | Very low (~1 ms) | Every frame |
-| 3. OCR and icons | Look at **changed regions only** | Medium, runs on local CPU | Only on change, once it settles |
+| 3. OCR and icons | Look at **changed regions only** | Medium, runs on this PC (GPU after `gpu.bat`) | Only on change, once it settles |
 | 4. Vision model | Understand and respond | Highest (money or GPU) | Only when a rule fires, the scene changes, or you ask; capped by rate and daily spend |
 
 Capture, change detection and OCR each run in their own thread, so a slow step never holds up a fast one; models run in their plugin's own thread and never slow down capture.
@@ -817,8 +879,9 @@ Why things were built this way: see [docs/decisions.md](docs/decisions.md).
 - **v0.4**: common event fields (`source`, `priority`, `location`, `text`), rule packs, OCR in rules and lower OCR CPU use, event layer, UIA reading, a new window picker (Applications / Entire screen / Hide)
 - **v0.5**: read-only MCP interface (waiting, checking, looking closely at an area, looking back), screen labels (`builtin:labels`), view/motion detection, object detection and tracking (`builtin:objects`), small models on the GPU, everyday and full power
 - **v0.6**: full GUI (tray icon, what to watch, features, settings, updates)
-- **v0.7**: other mainstream AI assistants besides Claude
-- **v0.8-0.9**: repeated tests on real tasks, stability fixes, docs
+- **v0.6.5**: for everyday use: AI Auto, watching for something, long-term memory, masking of codes and passwords, labels per app, text read on the GPU, one start file
+- **v0.7**: a wider test on real recordings, and more accurate recognition
+- **v0.8-0.9**: other mainstream AI assistants besides Claude, repeated tests on real tasks, stability fixes, docs
 - **v1.0**: AI has reliable "eyes on the screen" through MCP. **Screen only until v1.0**
 - **v2.0 and later**: cameras (e.g. smart glasses), distance and other sensors (events already reserve `modality`)
 

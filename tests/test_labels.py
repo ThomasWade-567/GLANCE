@@ -199,6 +199,9 @@ def test_open_session_falls_back_to_cpu():
             self.names = [p if isinstance(p, str) else p[0] for p in providers]
             tried.append(self.names[0])
 
+        def get_providers(self):
+            return self.names
+
     def check(session):
         if session.names[0] != "CPUExecutionProvider":
             raise RuntimeError("no memory on the GPU")

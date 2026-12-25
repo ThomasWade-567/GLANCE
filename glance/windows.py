@@ -6,6 +6,7 @@
 
 import ctypes
 import os
+import sys
 from ctypes import wintypes
 from dataclasses import dataclass
 
@@ -26,6 +27,11 @@ class Window:
     hwnd: int = 0  # Windows 给窗口的编号，截单个窗口时用
 
 
+# Glance 自己的黑窗口在窗口列表里用这个名字，不用原来的程序名（WindowsTerminal.exe 等）：
+# 这样只排除这一个窗口，同一个程序的其他窗口照常看。Selection.keeps() 永远不认它。
+OWN_CONSOLE = "glance-console"
+
+
 # ---- Windows 接口声明（只在 Windows 上加载） ----
 
 GWL_EXSTYLE = -20
@@ -33,6 +39,7 @@ WS_EX_TRANSPARENT = 0x20
 WS_EX_LAYERED = 0x80000
 WS_EX_TOOLWINDOW = 0x80
 GW_OWNER = 4
+GA_ROOTOWNER = 3
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 DWMWA_CLOAKED = 14
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -69,6 +76,9 @@ def _load():
     user32.GetWindow.restype = H
     user32.GetWindowRect.argtypes = [H, ctypes.POINTER(wintypes.RECT)]
     user32.GetWindowThreadProcessId.argtypes = [H, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetAncestor.argtypes = [H, wintypes.UINT]
+    user32.GetAncestor.restype = H
+    kernel32.GetConsoleWindow.restype = H
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.QueryFullProcessImageNameW.argtypes = [
@@ -253,6 +263,21 @@ def overlay_rects() -> list[Rect]:
     return out
 
 
+def own_console() -> int:
+    """Glance 正往哪个黑窗口里打印：返回它的编号；没有黑窗口，或输出转到了别处（文件、图形界面）时返回 0。
+
+    老式黑窗口：GetConsoleWindow 就是它。Windows Terminal：拿到的是一个替身，替身的主人才是真正的窗口。
+    标签页可以拖到另一个窗口，主人会跟着变，所以每次都重新查。
+    有的终端（如 VS Code 里的）不设主人，只能找到藏着的替身：也返回 0。
+    """
+    if sys.stdout is None or not sys.stdout.isatty():
+        return 0
+    user32, kernel32, _, _ = _load()
+    hwnd = kernel32.GetConsoleWindow()
+    top = user32.GetAncestor(hwnd, GA_ROOTOWNER) if hwnd else None
+    return top if top and user32.IsWindowVisible(top) else 0
+
+
 def list_windows() -> list[Window]:
     """返回所有看得见的窗口，顺序是从最上层到最下层。"""
     user32, kernel32, dwmapi, _ = _load()
@@ -266,6 +291,7 @@ def list_windows() -> list[Window]:
     user32.EnumWindows(collect, 0)  # 系统按从上到下的层叠顺序给出
 
     names: dict[int, str] = {}
+    own = own_console()
     out = []
     for hwnd in hwnds:
         if not user32.IsWindowVisible(hwnd):
@@ -290,6 +316,8 @@ def list_windows() -> list[Window]:
         app = names[pid.value]
         if app == UWP_FRAME:  # 应用商店应用：换成外框里真正的程序名，黑名单里写 systemsettings.exe 才屏蔽得掉
             app = _uwp_app(user32, kernel32, hwnd, pid.value, names) or app
+        if own and hwnd == own:
+            app = OWN_CONSOLE
 
         exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         out.append(Window(

@@ -114,7 +114,7 @@ def state_line(ctx, focus: dict | None, label: dict | None) -> str:
         t = _cut(e.get("text", ""))
         if t and t not in seen:
             seen.add(t)
-            texts.append(t + source_tag(e))
+            texts.append((f"[{e['tag']}] " if e.get("tag") else "") + t + source_tag(e))
         if len(texts) >= TEXT_LINES:
             break
     if texts:

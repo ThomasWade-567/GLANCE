@@ -86,6 +86,16 @@ def test_dirty_limits_where_to_look():
     assert t.changed
 
 
+def test_settled_looks_only_at_that_place():
+    t = ChangeTracker(settle=0.15)
+    t.update(blank(), 0.0)
+    t.update(with_text("Hello", x=40), 1.0)
+    text, elsewhere = (0, 32, 128, 128), (256, 0, 512, 256)
+    assert not t.settled(text, 1.1) and t.settled(elsewhere, 1.1)
+    assert not t.settled(text, 1.2), "停住了，但还没交给 OCR"
+    assert t.poll(1.2) and t.settled(text, 1.2)
+
+
 def test_speed_4k():
     """4K 画面一帧的变化检测要够快（目标 ≤ 3 毫秒；云端测试机器慢，这里放宽到 30）。"""
     rng = np.random.default_rng(0)

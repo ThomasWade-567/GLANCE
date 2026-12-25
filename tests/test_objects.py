@@ -7,6 +7,7 @@
 
 import logging
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -333,6 +334,40 @@ def test_gpu_looks_more_often_unless_configured():
     assert loaded("Dml", every_s=2, confirm=1) == (2.0, 1, 1, False)
 
 
+def test_recheck_turns_itself_on_only_on_the_gpu_at_daily_power():
+    import tempfile
+    from pathlib import Path
+
+    from glance.labels import MODEL_FILES as SIGLIP_FILES
+    from glance.objects import MODEL_FILES
+
+    def namer_on(device, full=False, files=True, broken=False, **options):
+        with tempfile.TemporaryDirectory() as d:
+            for name in [*MODEL_FILES, *(SIGLIP_FILES if files else [])]:
+                (Path(d) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(d) / name).touch()
+            det = FakeDetector([[]])
+            det.device = device
+            made = []
+
+            def namer(_):
+                made.append(1)
+                if broken:
+                    raise RuntimeError("no")
+                return object()
+
+            p = ObjectsPlugin({"model_dir": d, "siglip_dir": d, "download": False, **options}, detector_factory=lambda: det,
+                              namer_factory=namer, start_thread=False, full=full)
+            p.setup(FakeCtx())
+            assert p.load() and len(made) <= 1  # 复查用不了也照常认东西
+            return p.namer is not None
+
+    assert namer_on("Dml")
+    assert not namer_on("CPU") and not namer_on("Dml", full=True) and not namer_on("Dml", recheck=False)
+    assert namer_on("CPU", recheck=True)
+    assert not namer_on("Dml", files=False) and not namer_on("Dml", broken=True)
+
+
 def test_track_off_only_reports_the_set():
     p, ctx, det = make([[obj("cat", bbox=(5, 40, 10, 10))]] * 2 + [[obj("cat", bbox=(60, 40, 10, 10))]], track=False)
     run(p, ctx, 4)
@@ -476,6 +511,7 @@ def test_mcp_plugin_gets_the_objects_plugin():
 
 def test_changes_within_the_gap_are_merged():
     p, ctx, _ = make([[]], min_gap_s=5, confirm=1)
+    p.named_at = {"dog": 99.0, "cup": 100.0}  # 刚报过的：照样等
     clock = [100.0]
     ctx.now = lambda: clock[0]
     seq = [["cat"], ["cat", "dog"], ["cat"], ["cat"], ["cat", "cup"], ["cat", "cup"], ["cat", "cup"], ["cat", "cup"]]
@@ -488,6 +524,41 @@ def test_changes_within_the_gap_are_merged():
         p.step()
     assert [e["names"] for e in ctx.events] == ["cat", "cat, cup"], ctx.events  # 狗闪了一下：不说
     assert [c["change"] for c in ctx.events[1]["changes"]] == ["appear"]
+
+
+def test_new_kind_does_not_wait_for_the_gap():
+    p, ctx, _ = make([[]], min_gap_s=5, confirm=2, track=False)
+    clock = [100.0]
+    ctx.now = lambda: clock[0]
+    told = []
+    # 猫走了、领带露面两秒：领带马上报。之后领带每两秒闪一次：同一类东西还是至少隔 5 秒
+    seq = [["cat"]] * 2 + [[]] * 2 + [["tie"]] * 2 + [[], [], ["tie"], ["tie"]] * 6
+    for i, names in enumerate(seq):
+        clock[0] = 100.0 + i
+        ctx.image = np.full((90, 160, 3), i * 30 % 256, np.uint8)
+        p.detector.answers = [[obj(n, 0.9, (0, 0, 20, 20)) for n in names]]
+        before = len(ctx.events)
+        p.step()
+        if len(ctx.events) > before:
+            told.append((i, ctx.events[-1]["names"]))
+    assert told[:2] == [(1, "cat"), (5, "tie")], told
+    later = [i for i, _ in told[1:]]
+    assert all(b - a >= 5 for a, b in zip(later, later[1:])), told
+
+
+def test_kind_seen_before_comes_back_between_events():
+    p, ctx, _ = make([[]], min_gap_s=5, confirm=2)
+    clock = [100.0]
+    ctx.now = lambda: clock[0]
+    # 杯子报过又没了；笔记本刚报完，杯子回来露面三秒：不用等下一个 5 秒，否则它走了就再也不提
+    seq = [["cup"]] * 2 + [[]] * 8 + [["laptop"]] * 2 + [["laptop", "cup"]] * 3 + [["laptop"]] * 6
+    where = {"cup": (0, 0, 20, 20), "laptop": (60, 0, 40, 40)}
+    for i, names in enumerate(seq):
+        clock[0] = 100.0 + i
+        ctx.image = np.full((90, 160, 3), i * 30 % 256, np.uint8)
+        p.detector.answers = [[obj(n, 0.9, where[n]) for n in names]]
+        p.step()
+    assert "cup, laptop" in [e["names"] for e in ctx.events], [e["names"] for e in ctx.events]
 
 
 def test_net_changes():
@@ -529,6 +600,35 @@ def test_power_setting():
         assert "power" in str(e)
     else:
         raise AssertionError("max")
+
+
+def test_model_is_let_go_when_turned_off():
+    import gc
+    import weakref
+
+    class Model:
+        device = "CPU"
+        names = {}
+
+    made = []
+
+    def factory():
+        m = Model()
+        made.append(weakref.ref(m))
+        return m
+
+    gc.disable()  # 不能靠垃圾回收：什么时候来说不准
+    try:
+        p = ObjectsPlugin({}, detector_factory=factory)
+        p.load = lambda: setattr(p, "detector", p.factory()) or True
+        p.step = lambda: None
+        p.setup(type("Ctx", (), {"log": logging.getLogger("glance.test")})())
+        while not made:
+            time.sleep(0.01)
+        p.shutdown()
+        assert p.detector is None and made[0]() is None
+    finally:
+        gc.enable()
 
 
 if __name__ == "__main__":

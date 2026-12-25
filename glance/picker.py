@@ -22,7 +22,7 @@ import numpy as np
 
 from .i18n import tr
 from .selection import ALLOW, DENY, Selection
-from .windows import UWP_FRAME
+from .windows import OWN_CONSOLE, UWP_FRAME
 
 FONT = ("Microsoft YaHei UI", 11)
 SMALL = ("Microsoft YaHei UI", 9)
@@ -44,7 +44,7 @@ def open_apps(windows, own: str = OWN) -> dict[str, list]:
     """程序名 -> 它的普通窗口（从上到下）。不含 Glance 自己的窗口（程序名是 own，标题以 TITLE 开头；别的软件的标题也可能这样开头）。"""
     apps: dict[str, list] = defaultdict(list)
     for win in windows:
-        if win.listed and win.app and not (win.app == own and win.title.startswith(TITLE)):
+        if win.listed and win.app and win.app != OWN_CONSOLE and not (win.app == own and win.title.startswith(TITLE)):
             apps[win.app].append(win)
     return dict(sorted(apps.items()))
 

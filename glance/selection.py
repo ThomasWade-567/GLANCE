@@ -4,12 +4,14 @@
 """
 
 import json
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from .windows import Window
+from .windows import OWN_CONSOLE, Window
 from .i18n import tr
 
 CONFIG_PATH = Path("glance-config.json")
@@ -25,15 +27,17 @@ class Selection:
     monitor: int = 0  # 看哪块显示器：0 = 全部，1 = 主屏幕，2 = 第二块……（命令行 --monitor 优先）
 
     def keeps(self, app: str) -> bool:
-        """这个软件的画面能不能看。"""
+        """这个软件的画面能不能看。Glance 自己的黑窗口永远不看，不然会把自己打印的字再读一遍。"""
+        if app == OWN_CONSOLE:
+            return False
         return (app in self.apps) == (self.mode == ALLOW)
 
 
 def load(path: Path = CONFIG_PATH) -> Selection | None:
     """读取保存的选择；还没保存过就返回 None。"""
-    if not path.exists():
-        return None
     data = read_config(path)
+    if not data and not path.exists():
+        return None
     mode = data.get("mode", DENY)
     if mode not in (ALLOW, DENY):
         raise ValueError(tr("{path} 里的 mode 只能是 allow 或 deny，现在是 {mode!r}", "mode in {path} must be allow or deny, not {mode!r}",
@@ -47,14 +51,33 @@ def load(path: Path = CONFIG_PATH) -> Selection | None:
 
 def read_config(path: Path = CONFIG_PATH) -> dict:
     """整个配置文件的内容（dict）；文件不存在时返回空 dict。"""
-    if not path.exists():
+    try:  # 不先问 exists()：文件暂时打不开时它也说「没有」，设置就会被当成空的
+        return json.loads(file_retry(lambda: path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+
+
+_file_lock = threading.Lock()
+
+
+def file_retry(action):
+    """读写配置文件都从这里过。Windows 上，别的程序（杀毒、同步盘、编辑器）正开着它时会报「拒绝访问」，等一下再试，
+    最多约 1 秒；同一个进程里的读和写轮流来。"""
+    for left in range(20, -1, -1):
+        try:
+            with _file_lock:
+                return action()
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.05)
 
 
 def save(sel: Selection, path: Path = CONFIG_PATH) -> None:
     """只更新 mode、apps 和 monitor，配置文件里的其他设置原样保留。"""
     data = read_config(path)
+    if data.get("mode", DENY) != sel.mode:  # 换了模式：原来那个模式的名单记到旁边，屏蔽名单不会丢（见 gui.app_lists）
+        data["other_apps"] = data.get("apps", [])
     data.update(mode=sel.mode, apps=sorted({a.lower() for a in sel.apps}), monitor=sel.monitor)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 

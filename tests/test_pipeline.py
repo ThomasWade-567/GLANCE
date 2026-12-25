@@ -4,6 +4,7 @@
 运行：python -m tests.test_pipeline
 """
 
+import dataclasses
 import threading
 import time
 
@@ -14,7 +15,7 @@ from glance.change import ChangeTracker
 from glance.events import Emitter, LifecycleEvent, StatsEvent
 from glance.eventlayer import EventLayer
 from glance.layout import Line
-from glance.pipeline import DropOldestQueue, LatestSlot, Pipeline, RateControl, Region, WinApi
+from glance.pipeline import DropOldestQueue, LatestSlot, OcrQueue, Pipeline, RateControl, Region, WinApi
 from glance.selection import ALLOW, DENY, Selection
 from glance.windows import Window, app_at
 
@@ -52,6 +53,24 @@ class FakeOCR:
     def read(self, img):
         self.seen.append(img)
         return [Line("Hello world", 10, 10, 60, 20, score=0.9)]
+
+
+def test_title_bar_text_gets_no_label():
+    from glance.tags import Tagger
+
+    tagger = Tagger.from_config({"tag_apps": [{"app": "notepad.exe", "set": "video"}],
+                                 "tag_sets": {"video": {"playing": False, "labels": [{"name": "any", "where": "any"}]}}})
+    for top, want in ((0, "any"), (30, None)):  # 内容区从 top 开始；假 OCR 读到的字在 10~20
+        got = []
+        win = fake_win([EDITOR])
+        win.client_rect = lambda hwnd, top=top: (0, top, 100, 100)
+        pipe = Pipeline(Selection(DENY, []), [FakeBackend()], MONITOR, SCREENS, FakeOCR, got.append, win=win, ocr_confirm=1, tagger=tagger)
+        pipe.start()
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not any(e.type == "text" for e in got):
+            time.sleep(0.02)
+        pipe.stop()
+        assert next(e for e in got if e.type == "text").tag == want
 
 
 def fake_win(windows, fg=1, rects=None, overlays=()):
@@ -390,16 +409,85 @@ def test_same_region_not_read_twice():
     img = np.full((40, 80, 3), 200, np.uint8)
     other = img.copy()
     other[0, 0] = 0
-    for pixels in (img, img.copy(), other):
-        pipe.regions.put(Region(1, pixels, 0, 0, [EDITOR], sel.keeps, time.time()))
     t = threading.Thread(target=pipe._ocr_loop, args=(ocr,), daemon=True)
     t.start()
-    time.sleep(0.4)
+    for pixels in (img, img.copy(), other):  # 一块读完再来下一块，不然还没读的会被换掉
+        pipe.regions.put(Region(1, pixels, 0, 0, [EDITOR], sel.keeps, time.time()))
+        time.sleep(0.15)
     pipe._stop.set()
     t.join(1)
     assert len(ocr.seen) == 2, "第二块和第一块一模一样，不应该再识别"
     assert pipe.stats().ocr_reused == 1
     assert [e["text"] for e in events if e["type"] == "text"] == ["Hello world"]
+
+
+FRAME = np.arange(300 * 300 * 3, dtype=np.uint32).reshape(300, 300, 3).astype(np.uint8)
+
+
+def region(l, t, r, b, frame=1, **kw):
+    kw.setdefault("wall", float(frame))
+    kw.setdefault("still", True)
+    return Region(frame, FRAME[t:b, l:r].copy(), l, t, [], None, **kw)
+
+
+def test_newer_picture_replaces_the_unread_one_and_keeps_its_place():
+    q = OcrQueue(9)
+    q.put(region(0, 0, 50, 50, 1))
+    q.put(region(200, 200, 250, 250, 2))
+    q.put(region(0, 0, 60, 60, 3))  # 盖住第一块：换掉它，还排在最前面
+    assert len(q) == 2 and (q.added, q.replaced, q.dropped) == (3, 1, 0)
+    first = q.get(0)
+    assert first.box == (0, 0, 60, 60) and first.wall == 3 and first.since == 1, "晚了几秒从旧画面出现时算起"
+    assert q.get(0).box == (200, 200, 250, 250) and q.get(0) is None
+
+
+def test_overlapping_regions_are_cut_again_as_one():
+    settled = []
+    q = OcrQueue(9)
+    q.put(region(0, 0, 50, 50, 1))
+    q.put(region(10, 10, 60, 60, 2), FRAME, lambda box: settled.append(box) or True)
+    got = q.get(0)
+    assert got.box == (0, 0, 60, 60) == settled[0] and np.array_equal(got.pixels, FRAME[:60, :60]) and q.get(0) is None
+    # 只碰到一点、还有地方在动、或者新的没停稳：两块都留着
+    for new, still in ((region(45, 45, 95, 95, 2), True), (region(10, 10, 60, 60, 2), False), (region(10, 10, 60, 60, 2, still=False), True)):
+        q.put(region(0, 0, 50, 50, 1))
+        q.put(new, FRAME, lambda box: still)
+        assert q.get(0).box == (0, 0, 50, 50) and q.get(0) is new
+
+
+def test_older_picture_never_replaces_a_newer_one():
+    q = OcrQueue(9)
+    q.put(region(0, 0, 50, 50, 5))
+    q.put(region(0, 0, 60, 60, 4, still=False))  # 等了一会儿才放进来的，画面更旧
+    assert len(q) == 2 and q.replaced == 0
+    q.put(region(0, 0, 90, 90, 6, whole=True))  # 主动读的整个窗口缩小了读，不能代替小块
+    assert len(q) == 3
+
+
+def test_front_first_but_the_background_gets_its_turn():
+    q = OcrQueue(99, front=lambda r: r.left == 0)
+    for i in range(8):
+        q.put(region(0, i * 20, 20, i * 20 + 20))
+        q.put(region(100, i * 20, 120, i * 20 + 20))
+    got = [q.get(0) for _ in range(16)]
+    assert "".join("前" if r.left == 0 else "背" for r in got) == "前前前背前前前背前前背背背背背背"
+    for left in (0, 100):  # 各自还是先来先认
+        assert [r.top for r in got if r.left == left] == [i * 20 for i in range(8)]
+
+
+def test_full_queue_drops_the_place_that_keeps_changing():
+    q = OcrQueue(3, front=lambda r: r.left == 0)
+    for _ in range(5):
+        q.put(region(200, 200, 220, 220))  # 动态壁纸：来一次认一次
+        q.get(0)
+    q.put(region(0, 0, 20, 20))  # 前台
+    q.put(region(100, 0, 120, 20))  # 背景里只出现一次的字
+    q.put(region(200, 200, 220, 220))
+    q.put(region(100, 100, 120, 120))
+    assert q.dropped == 1 and [q.get(0).box[:2] for _ in range(3)] == [(0, 0), (100, 0), (100, 100)]
+    for i in range(4):  # 全是前台的也照样有上限
+        q.put(region(0, i * 20, 20, i * 20 + 20))
+    assert len(q) == 3 and q.dropped == 2
 
 
 def test_full_ocr_off():
@@ -490,3 +578,48 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("通过", name)
+
+
+def test_new_window_does_not_cover_hidden_one_until_its_animation_ends():
+    """新窗口的打开动画是半透明的：头半秒里，它下面屏蔽的窗口照样要涂黑；之后画面没变也要露出新窗口。"""
+    chat = Window("聊天", "chat.exe", (0, 0, 200, 100), hwnd=2)
+    calc = Window("计算器", "calc.exe", (0, 0, 200, 100), hwnd=3)
+    windows = [chat]
+
+    class OneFramePerChange(FakeBackend):
+        """和 dxgi 一样：画面没变就不给新帧。"""
+
+        signals_change = True
+        shown = 0
+
+        def latest(self):
+            if self.shown == len(windows):
+                return None
+            self.shown = len(windows)
+            return Frame(np.full((100, 200, 3), 255, np.uint8), time.monotonic())
+
+    pipe = make([OneFramePerChange()], Selection(DENY, ["chat.exe"]), FakeOCR, lambda e: None, fake_win(windows, fg=3))
+    pipe.start()
+    try:
+        time.sleep(0.1)
+        windows.insert(0, calc)
+        time.sleep(0.35)
+        assert not pipe._latest.pixels.any(), "动画期间下面屏蔽的窗口不能露出来"
+        time.sleep(0.7)
+        assert (pipe._latest.pixels[10:90, 10:190] == 255).all(), "动画结束后要看得到新窗口"
+        assert pipe._raw is None
+    finally:
+        pipe.stop()
+
+
+def test_settling_windows():
+    pipe = make([FakeBackend()], Selection(DENY, ["chat.exe"]), FakeOCR, lambda e: None, fake_win([]))
+    a, b = Window("a", "a.exe", (0, 0, 50, 50), hwnd=1), Window("b", "b.exe", (0, 0, 60, 60), hwnd=2)
+    assert pipe._settling([a], 10.0) == set()  # 启动时就在
+    assert pipe._settling([b, a], 11.0) == {2}  # 新出现
+    assert pipe._settling([b, a], 11.6) == set()
+    dragged = dataclasses.replace(a, rect=(5, 5, 55, 55))
+    assert pipe._settling([b, dragged], 12.0) == set()  # 只是拖动
+    assert pipe._settling([b, dataclasses.replace(a, rect=(0, 0, 90, 90))], 13.0) == {1}  # 最大化
+    assert pipe._settling([dataclasses.replace(b, minimized=True)], 14.0) == set()
+    assert pipe._settling([b], 15.0) == {2}  # 还原

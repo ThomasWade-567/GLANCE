@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from glance import mcp
+from glance.features import AutoFeatures
 from glance.layout import Line
 from glance.mcp import McpPlugin, clock
 
@@ -58,7 +59,7 @@ class FakeCtx:
         return np.zeros((100, 200, 3), np.uint8)
 
 
-def make(rect=(300, 400, 900, 800), asked=None, start_server=False, log_dir=None):
+def make(rect=(300, 400, 900, 800), asked=None, start_server=False, log_dir=None, **options):
     ocr = FakeOCR()
 
     def ask(question, log_dir):
@@ -66,12 +67,58 @@ def make(rect=(300, 400, 900, 800), asked=None, start_server=False, log_dir=None
             asked.append(question)
         return {"answer": "在看记事本"}
 
-    p = McpPlugin({}, Path(log_dir or tempfile.mkdtemp()), ocr_factory=lambda: ocr, foreground_rect=lambda: rect,
+    p = McpPlugin(options, Path(log_dir or tempfile.mkdtemp()), ocr_factory=lambda: ocr, foreground_rect=lambda: rect,
                   ask=ask, start_server=start_server)
     ctx = FakeCtx()
     p.setup(ctx)
     p.on_event({"type": "lifecycle", "state": "start", "screens": SCREENS, "ts": T0})
     return p, ctx, ocr
+
+
+def with_features(manual=None, broken=()):
+    f = AutoFeatures(manual or {"uia": True})
+    m, ctx, _ = make()
+    turned, told = [], []
+    f.turn = lambda name, on: turned.append((name, on)) or name not in broken
+    ctx.emit = lambda type, **e: told.append((e["ai"], e["on"])) if type == "features" else None
+    m.features = f
+    return m, f, turned, told
+
+
+def test_features_tool():
+    m, _, _ = make()
+    assert "off" in m.call("features", {"objects": True}) and "features on" not in m.call("screen_now", {})
+    m, f, turned, _ = with_features(broken=("motion",))
+    assert "on: text (always), uia\noff: objects, motion" == m.call("features", {})
+    assert "off: objects, motion" in m.call("screen_now", {})
+    out = m.call("features", {"objects": True, "uia": True, "motion": True})
+    assert turned == [("objects", True), ("motion", True)]  # 本来就开着的不动
+    assert "on: text (always), uia, objects" in out and "could not change: motion" in out and "load" in out
+    assert f.manual == {"uia": True, "objects": False, "motion": False}
+    for bad in ({"mcp": True}, {"memory": True}, {"objects": "yes"}):  # 隐私设置碰不到
+        try:
+            m.call("features", bad)
+            raise AssertionError("should fail")
+        except ValueError:
+            pass
+    f.turn = None
+    assert "starting" in m.call("features", {"objects": False}) and f.on["objects"]
+
+
+def test_features_go_back_when_every_assistant_left():
+    m, f, turned, told = with_features()
+    m.check_clients()
+    assert told == [([], ["uia"])]
+    with m.present("a", "Claude\n Code"):
+        m.call("features", {"objects": True, "uia": False})
+        m._clients["a"]["seen"] = -1e9  # 还在等推送：不算断开
+        m.check_clients()
+        m.check_clients()
+    m.check_clients()  # 刚说完话，也不算
+    assert told[1:] == [(["Claude Code"], ["objects"])] and f.on["objects"]
+    m._clients["a"]["seen"] = -1e9
+    m.check_clients()
+    assert told[2:] == [([], ["uia"])] and f.on == f.manual
 
 
 def test_screen_now():
@@ -233,7 +280,7 @@ def test_http_api_and_stdio_server():
             assert replies[0]["error"]["code"] == -32601  # 新客户端据此退回 initialize
             assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
             assert replies[1]["result"]["capabilities"]["experimental"] == {"claude/channel": {}}
-            assert [t["name"] for t in replies[2]["result"]["tools"]] == ["screen_now", "read_screen", "recent_events", "ask", "wait_for", "verify", "look_at", "look_back"]
+            assert [t["name"] for t in replies[2]["result"]["tools"]] == ["screen_now", "read_screen", "recent_events", "ask", "wait_for", "verify", "look_at", "look_back", "watch", "watches", "search_history", "features"]
             assert replies[3]["result"] == {"content": [{"type": "text", "text": "model guess (may be wrong; check facts with read_screen): 在看记事本"}], "isError": False}
             assert replies[4]["error"]["code"] == -32602
             assert replies[5]["error"]["code"] == -32700
@@ -245,7 +292,7 @@ def test_http_api_and_stdio_server():
 
 
 def test_state_push_settles_merges_and_rate_limits():
-    p, ctx, _ = make()
+    p, ctx, _ = make(push=True)
     emitted = []
     ctx.emit = lambda type, **f: emitted.append((type, f))
 
@@ -286,7 +333,7 @@ def test_state_push_settles_merges_and_rate_limits():
     # 外部取推送：after 之后的；编号比现有大 = Glance 重开过，马上返回
     out = json.loads(p.changes(2, timeout_s=0))
     assert [e["text"] for e in out["changes"]] == ["moving: forward", "stopped moving"] and out["last"] == 4
-    assert json.loads(p.changes(99, timeout_s=5)) == {"last": 4, "changes": [], "current": "now: game.exe — Block Game | looks like (guess): game"}
+    assert json.loads(p.changes(99, timeout_s=5)) == {"last": 4, "changes": [], "watching": 0, "current": "now: game.exe — Block Game | looks like (guess): game"}
     # 把握低的标签不算换了
     ev(70, type="label", name="menu", score=0.51, app="game.exe")
     p.tick(T0 + 80)
@@ -306,9 +353,19 @@ def test_state_push_off_and_title_option():
     assert [e["text"] for _, e in p._pushes] == ["now: chrome.exe"]  # 标题不算
 
 
+def test_state_changes_are_not_pushed_unless_asked():
+    p, ctx, _ = make()
+    emitted = []
+    ctx.emit = lambda type, **f: emitted.append(type)
+    p.on_event({"type": "focus", "app": "chrome.exe", "title": "a", "ts": T0})
+    p.tick(T0 + 3)
+    assert emitted == ["state"] and "chrome.exe" in p.wait_for(types=["state"], since_s=10, timeout_s=0.1)  # 事件还在，等得到
+    assert json.loads(p.changes(-1)) == {"last": 0, "changes": [], "watching": 0, "current": ""}  # 但不推给 AI
+
+
 def test_push_loop_sends_channel_notifications():
     with tempfile.TemporaryDirectory() as tmp:
-        p, ctx, _ = make(start_server=True, log_dir=tmp)
+        p, ctx, _ = make(start_server=True, log_dir=tmp, push=True)
         ctx.emit = lambda type, **f: None
         try:
             sent, stop = [], __import__("threading").Event()

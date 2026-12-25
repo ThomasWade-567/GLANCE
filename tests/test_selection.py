@@ -104,7 +104,7 @@ def test_save_keeps_other_settings_and_monitor():
         path.write_text('{"mode": "allow", "apps": ["a.exe"], "ocr_threads": 2}', encoding="utf-8")
         save(Selection(DENY, ["b.exe"], 2), path)
         data = json.loads(path.read_text(encoding="utf-8"))
-        assert data == {"mode": "deny", "apps": ["b.exe"], "ocr_threads": 2, "monitor": 2}
+        assert data == {"mode": "deny", "apps": ["b.exe"], "other_apps": ["a.exe"], "ocr_threads": 2, "monitor": 2}
         assert load(path).monitor == 2
         for bad in ("-1", "true", '"1"'):
             path.write_text('{"mode": "deny", "monitor": %s}' % bad, encoding="utf-8")

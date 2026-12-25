@@ -6,6 +6,8 @@
 
 「同一行」= 去掉空白后文字一样，中心点相差不超过行高（至少 8 像素）。
 「一轮看到」算下面任一种：
+0. 停稳了才来识别的区域（Region.still）：像素已经连着几帧没变，读到就算两轮。没停稳的区域会带着 GAP 秒后的样子，马上再读一遍（按 1 算）。
+   这两条都只看截屏那一刻前后的画面：识别可能要好几秒，等读完再看最新一帧，字早就换了，读对的也会被扔掉。
 1. 识别线程又读了这块地方（重新 OCR，或者像素一模一样、直接用了缓存的结果），同一位置读到同样的字；
 2. 识别线程下一次轮询时（至少隔 GAP 秒），最新一帧里这行字的像素和读到它时一模一样。
    一模一样的像素再 OCR 一次结果也一样（和缓存同一个道理），所以不用真的再读。
@@ -55,6 +57,12 @@ def _near(a: Box, b: Box) -> bool:
     return abs(ax - bx) <= tol and abs(ay - by) <= tol
 
 
+def _slid(a: Box, b: Box) -> bool:
+    """b 是不是 a 在同一行往左飘过去的。"""
+    tol = max(MIN_TOL, a[3] - a[1], b[3] - b[1])
+    return _center(b)[0] < _center(a)[0] - tol and abs(_center(a)[1] - _center(b)[1]) <= tol / 2
+
+
 class Confirmer:
     def __init__(self, need: int = NEED, gap: float = GAP, ttl: float = TTL):
         self.need = max(1, need)
@@ -68,23 +76,29 @@ class Confirmer:
         """还在等确认的行数。"""
         return len(self._pending)
 
-    def read(self, rect: Box, found: list[tuple[str, Box, np.ndarray, Any]], now: float) -> list:
+    def read(self, rect: Box, found: list[tuple[str, Box, np.ndarray, Any]], now: float, slid=None, rounds: int = 1) -> list:
         """一轮识别的结果。rect：这一轮读的区域；found：[(文字, 框, 这行字的像素, payload)]。
-        返回这一轮确认了的 payload（need = 1 时就是全部）。"""
+        返回这一轮确认了的 payload（need = 1 时就是全部）。rounds：这次识别算看到几轮。
+
+        slid 给出时（内容标签里有弹幕这一种）：同样的字在同一行往左挪了，也算又看到，并调用 slid(payload)。"""
         if self.need <= 1:
             return [f[3] for f in found]
         with self._lock:
             touched = []  # 这一轮看到的（新的和再次看到的）
             for text, box, crop, payload in found:
                 key = _norm(text)
-                old = next((p for p in self._pending if p.key == key and _near(p.box, box) and
-                            not any(p is q for q in touched)), None)
+                same = [p for p in self._pending if p.key == key and not any(p is q for q in touched)]
+                old = next((p for p in same if _near(p.box, box)), None)
+                if old is None and slid is not None:
+                    old = next((p for p in same if _slid(p.box, box)), None)
+                    if old is not None:
+                        slid(payload)
                 if old is None:
                     old = _Pending(key, box, crop, payload, 0, now, now)
                     self._pending.append(old)
                 else:  # 再次看到：换成这次读到的（位置、时间更新）
                     old.box, old.crop, old.payload = box, crop, payload
-                old.seen += 1
+                old.seen += rounds
                 old.last = now
                 touched.append(old)
             l, t, r, b = rect

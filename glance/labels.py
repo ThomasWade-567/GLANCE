@@ -20,6 +20,7 @@
 python -m glance label-test 图片.png ...：用配置里的标签给截图打分，看分得准不准。
 """
 
+import contextlib
 import logging
 import sys
 import threading
@@ -30,6 +31,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import gpu
 from .i18n import tr
 
 log = logging.getLogger("glance.models")
@@ -132,6 +134,9 @@ def open_session(path: Path, device: str = "auto", threads: int = THREADS, check
     import onnxruntime as ort
 
     names = providers(device)
+    key = (str(path.resolve()), threads, tuple(sorted((dims or {}).items())))
+    if gpu.DML in names and key in gpu.opened:
+        return gpu.opened[key]
     while True:
         opts = ort.SessionOptions()
         if threads > 0:
@@ -147,9 +152,12 @@ def open_session(path: Path, device: str = "auto", threads: int = THREADS, check
             else:
                 with_options.append(name)
         try:
-            session = ort.InferenceSession(str(path), opts, providers=with_options)
-            if check is not None:
-                check(session)
+            with gpu.LOCK if gpu.DML in names else contextlib.nullcontext():
+                session = gpu.guard(ort.InferenceSession(str(path), opts, providers=with_options))
+                if check is not None:
+                    check(session)
+            if isinstance(session, gpu.Locked):
+                gpu.opened[key] = session
             return session
         except Exception as e:
             if names == ["CPUExecutionProvider"]:

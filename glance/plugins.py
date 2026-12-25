@@ -18,7 +18,7 @@ import importlib.util
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -87,6 +87,11 @@ class PluginContext:
         """
         grabber = self.bus.grabber if self.bus is not None else None
         return grabber(bbox=bbox, screen=screen, window_at=window_at) if grabber else None
+
+    def windows(self) -> list[dict]:
+        """最新一帧里的窗口，从最上层到最下层（见 Pipeline.windows）。回放时是空的。"""
+        lister = self.bus.window_lister if self.bus is not None else None
+        return lister() if lister else []
 
     def scene(self) -> dict | None:
         """最新的「当前局面」（最近一个 scene 事件的拷贝，见 builtin:scene）。没有时返回 None。"""
@@ -268,11 +273,13 @@ class Dispatcher:
         self.emit: Callable[[Any], None] | None = None  # 用来发事件、编 seq（通常是 Emitter）
         # 取最新一帧的一块（Pipeline.grab）。回放时为 None，ctx.grab 返回 None
         self.grabber: Callable[..., Any] | None = None
+        self.window_lister: Callable[[], list[dict]] | None = None  # Pipeline.windows；回放时为 None
         # True = 正在实时观察屏幕，ctx.now() 用真实时间；回放时用最新事件的时间
         self.live = False
         self._history: collections.deque = collections.deque(maxlen=HISTORY_MAX)
         self._latest_ts: float | None = None
         self._scene: dict | None = None  # 最近一个 scene 事件
+        self._current: dict[str, dict] = {}  # 最近的 lifecycle start 和 focus：运行中途才打开的插件要先知道这两样
         self._history_lock = threading.Lock()
 
     def load(self, dirs: list[Path], entries: list[PluginEntry], builtins: dict | None = None,
@@ -305,6 +312,26 @@ class Dispatcher:
                 self.runners.append(runner)
                 if not builtin:  # 内置插件不提示，保持和 v0.1 一样的输出
                     log.info(tr("已加载插件 %s", "Loaded plugin %s"), entry.name)
+
+    def turn(self, name: str, on: bool, entries: list[PluginEntry], builtins: dict) -> bool:
+        """运行中途打开或关掉一个内置插件，选项照配置里写的。返回成没成功。"""
+        old = [r for r in self.runners if r.name == name]
+        if not on:
+            self.runners = [r for r in self.runners if r.name != name]  # 换一个新列表：别的线程可能正在用旧的发事件
+            for r in old:
+                r.stop()
+            return True
+        if old:
+            return True
+        mine = [e for e in entries if e.name == name] or [PluginEntry(name)]
+        self.load([], [replace(e, enabled=True) for e in mine], builtins)
+        new = [r for r in self.runners if r.name == name]
+        with self._history_lock:  # 拿着锁：这时来的新事件会排在后面，不会被旧的盖掉
+            for event in self._current.values():
+                for r in new:
+                    if r.wants(event):
+                        r.put(event)
+        return bool(new)
 
     def add(self, runner: PluginRunner, timeout: float = SETUP_TIMEOUT) -> bool:
         """直接加一个插件（测试用）。"""
@@ -352,6 +379,9 @@ class Dispatcher:
         if event.get("type") == "scene":
             with self._history_lock:
                 self._scene = event
+        if event.get("type") == "focus" or event.get("type") == "lifecycle" and event.get("state") == "start":
+            with self._history_lock:
+                self._current[event["type"]] = event
         ts = event.get("ts")
         if not isinstance(ts, (int, float)):
             return

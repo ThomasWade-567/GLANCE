@@ -33,6 +33,8 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 
 `text`、`icon`、`rule`、`uia`、`focus`、`window`、`model` 事件都有 `text`：一句可以直接交给大模型读的话。`text` 事件就是读到的那行字；`icon`、`focus`、`window` 的是 v0.4 起自动生成的，如「右上出现图标 gold_coin」「切换到 chrome.exe」，跟随界面语言（中文或英文）。
 
+事件里所有文字字段中的验证码、密码、密钥、银行卡号和证件号都换成了 `●●●●●●`（v0.6.5 起，见 `glance/mask.py`）；整行都被遮掉的 `text` 不发事件。
+
 坐标是虚拟桌面上的物理像素：主屏幕左上角是 (0,0)，其他屏幕的坐标可能是负数。屏幕编号从 1 开始（1 = 主屏幕）。
 
 ## 事件类型
@@ -47,6 +49,8 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 | `region` | string | 在这块屏幕的九宫格位置：`top_left`、`top`、`top_right`、`left`、`center`、`right`、`bottom_left`、`bottom`、`bottom_right` |
 | `app` | string | 文字下面那个窗口的程序名，如 `chrome.exe`；查不到为 `""` |
 | `confidence` | float | OCR 置信度 0~1（可选；合并的行取各部分中最低的） |
+| `tag` | string | v0.6.5 新增（可选）：这段文字是什么，如 `字幕`，来自给这个软件选的标签组；没有选或拿不准时不带 |
+| `delay` | float | v0.6.5 新增：晚了几秒，从截到这个地方的新画面，到报出这行字 |
 
 同一段文字（忽略空格）60 秒内只发一次。v0.4 起这是事件层的默认设置 `"dedupe_s": {"core:ocr": 60}`，可以改。
 
@@ -100,6 +104,7 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 | `bbox` | [int, int, int, int] | 控件的范围 `[x, y, w, h]`，虚拟桌面坐标 |
 | `screen` | int | 屏幕编号 |
 | `region` | string | 九宫格标签 |
+| `tag` | string | v0.6.5 新增（可选）：这段文字是什么，如 `字幕`，来自给这个软件选的标签组；没有选或拿不准时不带 |
 
 `name` 和 `value` 各自最多 500 个字，更长的截断并以「…」结尾。
 
@@ -112,6 +117,8 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 | `screen` | int | 窗口中心所在的屏幕 |
 | `retitled` | bool | v0.5 新增：`true` = 没换窗口，只是标题变了（如记事本存盘后），新标题保持 1 秒才发；真的换窗口时不输出。被屏蔽的软件、关了 `focus_title` 时不发 |
 | `closed` | string | v0.5 新增：上一个前台窗口关掉了（或藏起来了，比如缩到托盘），如 `"notepad.exe — hello.txt - 记事本"`，跟着下一个 `focus` 一起发。被屏蔽的软件只写程序名。没关时不输出。切到别的虚拟桌面不算 |
+
+切到 Glance 自己打印字的黑窗口时，`focus` 的 `app` 是 `glance-console`，不带标题；这个窗口里的内容不会被读。
 | `text` | string | v0.4 新增：如「切换到 chrome.exe：新标签页」；不带标题时只有程序名 |
 
 ### `window`：选中的窗口出现在、或移到某块屏幕
@@ -203,6 +210,26 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 | `app` | string | 现在的前台程序名 |
 | `text` | string | 变了什么，如 `now: game.exe — Block Game (was explorer.exe) \| looks like: game`、`moving: forward`、`stopped moving`、`window title: …` |
 
+### `watch`：盯着的一件事结束了（v0.6.5 新增）
+
+`builtin:mcp` 发出（`source: "builtin:mcp"`，`priority: "high"`），一件 `watch` 结束时发一次：字出现了或不见了、到时间没等到、窗口关了。取消的不发。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `watch` | int | 第几件 |
+| `app` | string | 盯的是哪个软件 |
+| `text` | string | 发生了什么，如 `watch 1 done: "下载完成" appeared in chrome.exe at (820,140), …` |
+
+### `features`：连着哪些 AI、开着哪些功能（v0.6.5 新增）
+
+`builtin:mcp` 发出，`priority: "low"`，启动时一次，之后变了才发。图形界面把它显示在首页。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `ai` | list | 连着的 AI 助手的名字，可以是空的 |
+| `on` | list | `uia`、`objects`、`motion` 里开着的；不允许 AI 开关时（`"ai_auto": false`）是空的 |
+| `text` | string | 如 `AI connected: Claude Code; on: text, objects` |
+
 ### `digest`：次要事件的摘要（v0.4 新增）
 
 只有在 `glance-config.json` 里写了 `event_layer` 才会有。每 `digest_s` 秒（默认 30）一次，把这段时间带 `text` 的 `low` 事件打包；这段时间没有就不发。`source` 是 `core:eventlayer`，`priority` 是 `normal`。写了 `"min_priority"` 的插件也会收到它。
@@ -231,13 +258,15 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 
 ### `stats`：性能统计（v0.3 新增）
 
-每 10 秒一个。控制台和文字日志不显示，`jsonl` 日志里有。数字都是这 10 秒内的平均值或计数。
+每 10 秒一个，停止时再发一个（v0.6.5 起，最后不满 10 秒的那段）。控制台和文字日志不显示，`jsonl` 日志里有。数字都是这段时间内的平均值或计数。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `fps` | float | 平均每秒截了几帧 |
 | `dropped_frames` | int | 截到了、但变化检测来不及看就被新帧盖掉的帧数 |
 | `dropped_regions` | int | 等 OCR 的区域太多、被丢掉的区域数 |
+| `replaced_regions` | int | v0.6.5 新增：还没认、同一个地方就有了新画面，被换掉的区域数（不算丢，新画面会认）；配置 `"ocr"` 不是 `"full"` 时没有这个字段 |
+| `ocr_regions` | int | v0.6.5 新增：一共来了多少个要 OCR 的区域；同上 |
 | `ocr_queue` | int | 现在还有几个区域在排队等 OCR |
 | `capture_ms` | float | 平均每帧截屏（含涂黑）的毫秒数 |
 | `detect_ms` | float | 平均每帧变化检测的毫秒数 |

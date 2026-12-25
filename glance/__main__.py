@@ -17,13 +17,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, backends, builtin_plugins, i18n, icons, ocr, perf, plugins, rules, selection, uia
+from . import __version__, backends, builtin_plugins, features, i18n, icons, ocr, perf, plugins, rules, selection, tags, uia
 from .events import Emitter, LifecycleEvent
 from .eventlayer import EventLayer
 from .i18n import tr
 from .backends.mss_backend import monitors
 from .pipeline import MAX_FPS, Pipeline, RateControl
-from .windows import screen_scale
+from .windows import OWN_CONSOLE, own_console, screen_scale
 
 POWERS = ("daily", "full")
 STATS_EVERY = 10.0  # 每隔这么多秒发一个 stats 事件
@@ -110,6 +110,10 @@ def main() -> None:
         from .mcp import main as mcp_main  # 放在最前面：标准输出只能有 MCP 消息，不能先打印别的
 
         return mcp_main(sys.argv[2:])
+    if sys.argv[1:2] == ["watch-wait"]:  # glance watch-wait <编号>：等一件 watch 结束，给收不到推送的助手在后台运行
+        from .mcp import wait_main
+
+        return wait_main(sys.argv[2:])
     try:
         i18n.setup(selection.read_config())
     except (ValueError, OSError) as e:  # 配置文件坏了：用默认语言，后面读配置时会再报具体错误
@@ -171,6 +175,8 @@ def main() -> None:
                         help=tr("用多少电脑资源：daily = 日常档（默认），full = 满载档，认东西更勤、更占显卡",
                                 "How much of the PC to use: daily (default), or full = looks for objects more often, more GPU load"))
     parser.add_argument("--pick", action="store_true", help=tr("重新选择要观察/屏蔽的窗口", "Choose again which windows to watch / hide"))
+    parser.add_argument("--console", action="store_true", help=tr("在黑窗口里运行：start.bat 不加参数会打开图形界面，加上它就在黑窗口里显示实时文字",
+                                                                      "Run in the black window: start.bat alone opens the GLANCE window, with this it prints the live text instead"))
     parser.add_argument("--gui-child", action="store_true", help=argparse.SUPPRESS)  # 由图形界面启动，见 gui.py
     parser.add_argument("--hide-app", default="", help=argparse.SUPPRESS)  # 这次运行另外屏蔽一个程序（图形界面自己），不写进配置
     args = parser.parse_args()
@@ -209,6 +215,7 @@ def main() -> None:
     ocr_set = ocr.settings(config)
     layer = EventLayer.from_config(config)
     uia_set = uia.settings(config)
+    tagger = tags.Tagger.from_config(config)
 
     if args.gui_child:
         from . import gui
@@ -216,12 +223,25 @@ def main() -> None:
         gone = gui.stop_when_closed()
         if args.hide_app and sel.mode == selection.DENY:
             sel.apps.append(args.hide_app)
+    elif sys.stdout.isatty():
+        if own_console():
+            print(tr("不看自己这个黑窗口（同一个窗口里的其他标签页也不看，想让 Glance 看就放到另一个窗口）",
+                     "Not watching this window (nor its other tabs; move them to another window if GLANCE should see them)"))
+            if sel.mode == selection.DENY:  # keeps() 已经不认它；写进这次的名单，拖动窗口、Alt+Tab 时也按屏蔽的软件处理
+                sel.apps.append(OWN_CONSOLE)
+        else:
+            print(tr("认不出自己在哪个窗口里（比如编辑器里的终端），只能跳过自己打印的行；想完全不看，请直接双击 start.bat 打开图形界面，或在单独的终端窗口里运行",
+                     "Can't tell which window this is (e.g. a terminal inside an editor), so only GLANCE's own lines are skipped. Double-click start.bat for the GLANCE window, or use a separate terminal window to leave it out completely"))
 
     plugins.setup_logging()
     dispatcher = plugins.Dispatcher()
     dispatcher.live = True
-    builtins = builtin_plugins.factories(Path(args.log_dir), datetime.now(), full=level == "full")
     dirs, entries = plugins.parse_config(config, selection.CONFIG_PATH.resolve().parent)
+    auto, shared = None, {}  # auto：「AI 自动」，没开 AI 访问或者人关掉了就是 None
+    if features.allowed(config) and any(e.name == "builtin:mcp" and e.enabled for e in entries):
+        auto = features.AutoFeatures({"uia": uia_set.enabled, **{n: any(e.name == f"builtin:{n}" and e.enabled for e in entries)
+                                                                 for n in ("objects", "motion")}})
+    builtins = builtin_plugins.factories(Path(args.log_dir), datetime.now(), full=level == "full", features=auto, shared=shared)
     if args.gui_child:  # 没有黑窗口，不用打印
         entries = [e for e in entries if e.name != "builtin:console"]
     dispatcher.load(dirs, entries, builtins)
@@ -243,27 +263,43 @@ def main() -> None:
         print(tr('配置里 "ocr" 是 "off"：规则包里的 ocr 规则不会运行', 'The config has "ocr": "off": ocr rules in rule packs will not run'))
         rule_ocr = False
     if ocr_set.mode == "full" or rule_ocr:
-        print(tr("正在加载 OCR 模型（第一次运行会自动下载，请稍等）...", "Loading OCR models (downloaded automatically on the first run, please wait)..."))
+        print(tr("正在加载 OCR 模型...", "Loading OCR models..."))
         if rule_ocr:
             engine.ocr = ocr.OCR.from_settings(ocr_set)  # 规则线程自己用一个，不和整屏 OCR 抢
     if ocr_set.mode != "full":
         print(tr("整屏 OCR 已关闭（配置 \"ocr\": \"{m}\"）", "Full-screen OCR is off (config \"ocr\": \"{m}\")", m=ocr_set.mode))
     reader = None
-    if uia_set.enabled:
+    if uia_set.enabled or auto:
         if sys.platform != "win32" or not uia.available():
-            print(tr("UIA 读取需要 Windows 和 uiautomation 库（pip install uiautomation），这次不读",
-                     "UIA reading needs Windows and the uiautomation library (pip install uiautomation); skipped this time"))
+            if uia_set.enabled:
+                print(tr("UIA 读取需要 Windows 和 uiautomation 库（pip install uiautomation），这次不读",
+                         "UIA reading needs Windows and the uiautomation library (pip install uiautomation); skipped this time"))
         else:
             reader = uia.Reader(uia_set)
+        if reader and uia_set.enabled:
             print(tr("UIA 读取已开启：只读前台窗口里看得见的控件，密码框不读", "UIA reading is on: only visible controls in the foreground window, never password boxes")
                   + (tr("；读得到字的窗口不再 OCR", "; windows UIA can read skip OCR") if uia_set.replace_ocr else ""))
     rate = RateControl(max_fps=args.max_fps, fixed=args.interval)
     pipe = Pipeline(sel, sources, monitor, screen_list, lambda: ocr.OCR.from_settings(ocr_set), emit, rate=rate,
                     focus_title=focus_title, ocr_workers=workers, icons=matcher,
                     frame_changes=dispatcher.wants_type("frame_change"), rules=engine, full_ocr=ocr_set.mode == "full",
-                    uia=reader, ocr_confirm=ocr_set.confirm,
+                    uia=reader, ocr_confirm=ocr_set.confirm, tagger=tagger,
                     overlay_grabbers=backends.make_sources(True)[0] if sel.mode == selection.DENY and sel.apps else None)
+    pipe.uia_on = reader is not None and uia_set.enabled
     dispatcher.grabber = pipe.grab
+    dispatcher.window_lister = pipe.windows
+
+    def turn(name: str, on: bool) -> bool:
+        if name == "uia":
+            pipe.uia_on = on and reader is not None and pipe.uia_error is None
+            return pipe.uia_on == on
+        ok = dispatcher.turn(f"builtin:{name}", on, entries, builtins)
+        if not on:
+            shared.pop(name, None)  # look_at 不能再借它用
+        return ok
+
+    if auto:
+        auto.turn = turn
     screens = [
         {"screen": i, "left": s["left"], "top": s["top"], "width": s["width"],
          "height": s["height"], "scale": screen_scale(s)}
@@ -322,6 +358,7 @@ def main() -> None:
         print(tr("正在停止……", "Stopping..."), flush=True)
         _ignore_ctrl_c(pipe.stop)
         emit.flush()
+        emit(pipe.stats())  # 最后不满 10 秒的那一段
         emit(LifecycleEvent(state="stop"))
     finally:
         _ignore_ctrl_c(pipe.stop)
