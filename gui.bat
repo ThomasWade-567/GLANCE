@@ -1,4 +1,4 @@
 @echo off
-rem Double-click to open the GLANCE window (it also puts an eye icon next to the clock).
-rem First run: creates the .venv folder and installs dependencies (needs internet).
+rem Use start.bat instead: it does the same. This file only stays for old shortcuts and for updating from 0.6.0
+rem (its updater restarts GLANCE through gui.bat). start.bat hides it.
 call "%~dp0start.bat" gui

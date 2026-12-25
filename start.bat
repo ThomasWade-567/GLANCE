@@ -1,8 +1,12 @@
 @echo off
 rem GLANCE one-click start: double-click this file.
 rem First run: creates the .venv folder and installs dependencies (needs internet).
-rem Later runs start right away. Options are passed through, e.g.  start.bat --pick
+rem Later runs start right away.
+rem It opens the GLANCE window. To see the live text in this black window instead:  start.bat --console
+rem Other options also run in the black window, e.g.  start.bat --pick
 cd /d "%~dp0"
+rem gui.bat is only kept for old shortcuts and for updating from 0.6.0; hide it, so there is one file to start.
+if exist gui.bat attrib +h gui.bat
 
 if exist ".venv\Scripts\python.exe" goto install
 
@@ -34,12 +38,20 @@ if errorlevel 1 (
     copy /y requirements.txt ".venv\glance-installed.txt" >nul
 )
 
-rem "gui" opens the window without this black one.
-if /i "%~1"=="gui" (
-    start "" ".venv\Scripts\pythonw.exe" -m glance gui
-    exit /b
+rem Double-clicked (or "gui", from the old gui.bat): open the window without this black one.
+if "%~1"=="" goto gui
+if /i "%~1"=="gui" goto gui
+rem "record" records test clips for eval\ (see record.bat).
+if /i "%~1"=="record" (
+    ".venv\Scripts\python.exe" -m eval.record
+    goto end
 )
 ".venv\Scripts\python.exe" -m glance %*
+goto end
+
+:gui
+start "" ".venv\Scripts\pythonw.exe" -m glance gui
+exit /b
 
 :end
 echo.

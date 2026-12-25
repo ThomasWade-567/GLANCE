@@ -22,7 +22,6 @@ nav button.on{background:var(--card);color:var(--ink);font-weight:600}
 main{flex:1;min-width:0;padding:16px 32px 24px 20px;overflow-y:auto}
 section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
 .box{background:var(--card);border-radius:14px;padding:22px 24px;display:flex;flex-direction:column;gap:16px;min-width:0}
-.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
 .row{display:flex;align-items:center;gap:20px}
 .grow{flex:1;min-width:0}
 #hero{flex-direction:row;align-items:center;gap:24px;padding:28px}
@@ -33,6 +32,7 @@ section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
 .seg{display:flex;gap:4px;background:var(--bg);padding:4px;border-radius:10px;align-self:flex-start}
 .seg.up{background:var(--card)}
 .seg button{padding:9px 18px;border-radius:7px;color:var(--mut)}
+.seg button:disabled{opacity:.6;cursor:default}
 .seg button.on{background:var(--acc);color:var(--on);font-weight:600}
 .bar{height:6px;border-radius:3px;background:var(--line);margin-top:6px;overflow:hidden}
 .bar div{height:6px;border-radius:3px;background:var(--acc)}
@@ -66,22 +66,30 @@ section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
 .plain{border:1px solid var(--line);border-radius:8px;padding:7px 16px;white-space:nowrap}
 .plain:hover{border-color:var(--acc)}
 .plain:disabled{color:var(--mut);cursor:default;border-color:var(--line)}
+.set{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.set input,.set select,.pick{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-width:0;max-width:260px}
+.set input:focus-visible,.set select:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chips span{background:var(--soft);border-radius:8px;padding:6px 13px;font-size:14px}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--off);flex:none}
+.dot.on{background:var(--acc)}
+#meters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px}
+.now{border-top:1px solid var(--line);padding-top:16px;display:flex;align-items:center;gap:16px}
 .note{background:var(--soft);border-radius:10px;padding:12px 16px}
 </style>
 </head>
 <body>
 <nav id="nav"></nav>
 <main>
+<p class="note" id="failed" role="alert" style="margin-bottom:18px" hidden></p>
 <section id="home">
   <div class="box" id="hero">
     <svg id="eye" aria-hidden="true" width="104" height="64" viewBox="0 0 104 64" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></svg>
     <div class="grow"><h1 id="title"></h1><p class="mut" id="sub"></p></div>
     <button class="main" id="toggle"></button>
   </div>
-  <div class="two">
-    <div class="box"><h2 id="load"></h2><div id="meters" style="display:flex;flex-direction:column;gap:14px"></div></div>
-    <div class="box"><h2 id="powerTitle"></h2><div class="seg" id="power"></div><p class="mut" id="powerText"></p></div>
-  </div>
+  <div class="box" id="auto"></div>
+  <div class="box"><h2 id="load"></h2><div id="meters"></div></div>
   <div class="box" style="gap:10px"><h2 id="recentTitle"></h2><div id="recent" style="display:flex;flex-direction:column;gap:10px"></div></div>
 </section>
 <section id="watch" hidden>
@@ -93,8 +101,15 @@ section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
 </section>
 <section id="feat" hidden>
   <h1 id="featTitle"></h1>
-  <div class="box" id="feats" style="padding:4px 24px;gap:0"></div>
+  <div id="feats" style="display:flex;flex-direction:column;gap:18px"></div>
   <p class="mut small" id="featNote"></p>
+</section>
+<section id="tags" hidden>
+  <h1 id="tagsTitle"></h1>
+  <p class="mut" id="tagsHint"></p>
+  <p class="note" id="tagsError" hidden></p>
+  <div class="box" id="tagApps" style="gap:0"></div>
+  <div class="box" id="tagSets" style="gap:0"></div>
 </section>
 <section id="settings" hidden>
   <h1 id="settingsTitle"></h1>
@@ -129,7 +144,14 @@ function segment(box, items) { // items：[文字, 选中没有, 点了做什么
   }));
 }
 async function call(name, ...args) {
-  S = await api[name](...args);
+  try {
+    S = await api[name](...args);
+    if (name !== "state") $("failed").hidden = true;
+  } catch (e) {
+    if (name === "state") return; // 每秒一次的刷新，下一次再说
+    $("failed").textContent = t("设置未保存，请重试：", "Not saved, try again: ") + (e.message || e);
+    $("failed").hidden = false;
+  }
   render();
 }
 function scope() {
@@ -158,10 +180,7 @@ function renderHome() {
     box.append(head, bar);
     return box;
   }));
-  $("powerTitle").textContent = t("性能模式", "Performance mode");
-  segment($("power"), [[t("日常档", "Everyday"), !S.full, () => call("set_full", false)], [t("满载档", "Full power"), S.full, () => call("set_full", true)]]);
-  $("powerText").textContent = S.full ? t("提高物体识别频率，显卡占用较高。适合电脑空闲时使用。", "Looks for objects more often and uses more GPU. For when the PC is free.")
-    : t("降低资源占用，减少对其他软件的影响。适合长时间运行。", "Stays out of the way of other apps. Fine to leave on.");
+  renderAuto(live);
   $("recentTitle").textContent = t("最近识别", "Seen recently");
   $("recent").replaceChildren(...(S.recent.length ? S.recent.map((r) => {
     const line = el("div", "line");
@@ -226,32 +245,63 @@ async function watchCall(name, arg) {
   await loadCards(false);
 }
 
+const NAMES = () => ({ text: t("文字识别", "Read text on screen"), uia: t("界面信息读取", "Read text and switches from apps"),
+  objects: t("物体识别", "Recognize objects"), motion: t("移动与视角检测", "Walking and turning") });
+function toggle(on, label, act) {
+  const b = el("button", on ? "sw on" : "sw");
+  b.setAttribute("role", "switch");
+  b.setAttribute("aria-checked", on);
+  b.setAttribute("aria-label", label);
+  b.append(el("i"));
+  b.addEventListener("click", act);
+  return b;
+}
+function renderAuto(live) {
+  const title = t("AI 自动", "AI Auto"), access = !!S.features.mcp, ai = live && S.auto && access && S.ai.length > 0;
+  const say = !S.auto ? t("已关闭，按「高级设置」中的选择运行。", "Off. Glance runs with what you chose under Advanced.")
+    : !access ? t("「AI 访问」未开启，按「高级设置」中的选择运行。", "AI access is off. Glance runs with what you chose under Advanced.")
+    : !live ? t("开始观察并连接 AI 后，由 AI 按需开启或关闭识别功能。", "Once Glance is watching and an AI is connected, the AI turns features on and off as needed.")
+    : ai ? t(`已连接 ${S.ai.join("、")}，由 AI 按需开启或关闭识别功能。`, `Connected: ${S.ai.join(", ")}. The AI turns features on and off as needed.`)
+    : t("未连接 AI，当前按「高级设置」中的选择运行。连接后自动切换为 AI 控制。", "No AI connected, so Glance runs with what you chose under Advanced. The AI takes over once connected.");
+  const head = el("div", "row"), text = el("div", "grow"), state = el("div", "row"), now = el("div", "now"), chips = el("div", "chips grow");
+  state.style.cssText = "gap:10px;margin-top:6px";
+  state.append(el("span", ai ? "dot on" : "dot"), el("span", "mut", say));
+  text.append(el("h2", "", title), state);
+  head.append(text, toggle(S.auto, title, () => call("set_auto", !S.auto)));
+  const names = NAMES(), on = ai ? S.ai_on : ["uia", "objects", "motion"].filter((k) => S.features[k]);
+  chips.append(...["text", ...on].map((k) => el("span", "", names[k])));
+  now.append(el("span", "mut small", ai ? t("AI 当前开启", "On now, by the AI") : live ? t("当前开启", "On now") : t("已选功能", "Chosen")), chips);
+  if (!ai) now.append(plain(t("高级设置", "Advanced"), () => go("feat")));
+  $("auto").replaceChildren(head, now);
+}
 function renderFeats() {
-  $("featTitle").textContent = t("功能", "Features");
-  const cheap = t("资源占用低", "Low usage"), some = t("资源占用较高", "Higher usage");
-  const rows = [
-    ["", t("文字识别", "Read text on screen"), t("识别屏幕上的中文和英文。基础功能，不能单独关闭。", "Chinese and English. The core of Glance, always on."), t("始终开启", "Always on")],
-    ["uia", t("界面信息读取", "Read text and switches from apps"), t("直接读取软件界面中的文字和开关状态，比图像识别更准确。", "More exact than reading the picture, and knows if a switch is on or off."), cheap],
-    ["objects", t("物体识别", "Recognize objects"), t("识别画面中的车辆、杯子、键盘等常见物体，结果会标注为推测。首次开启需联网下载模型。", "Cars, cups, keyboards and other everyday things, marked as a guess. Downloads a model the first time."), some],
-    ["motion", t("移动与视角检测", "Walking and turning"), t("用于第一人称游戏，检测角色移动和视角转动。日常使用建议关闭，滚动网页可能被误判为转动。", "For first-person games: knows if the view moves or turns. Turn it off otherwise, scrolling a page looks like turning."), some],
-    ["mcp", t("AI 访问", "Let the AI ask"), t("允许 AI 助手查询屏幕内容，并回看最近的画面。查询到的文字和图片会发送给该助手的服务商（例如 Claude 对应 Anthropic）。", "The AI can ask what is on screen and look back a few seconds. What it sees goes to the company behind it (for Claude, Anthropic)."), cheap],
-    ["log", t("保存记录", "Keep a log"), t("将识别到的文字保存为文件，仅存储在本机。", "Saves the text it sees to a file on this PC only."), cheap],
+  $("featTitle").textContent = t("高级设置", "Advanced");
+  const names = NAMES(), sw = (id, name) => toggle(!!S.features[id], name, () => call("set_feature", id, !S.features[id]));
+  const feature = (id, name, desc) => [name, desc, sw(id, name)];
+  const power = el("div", "seg"), n = S.apps.length;
+  segment(power, [[t("日常档", "Everyday"), !S.full, () => call("set_full", false)], [t("满载档", "Full power"), S.full, () => call("set_full", true)]]);
+  const groups = [
+    [t("识别功能", "Recognition"), t("「AI 自动」关闭或未连接 AI 时，按以下选择运行。AI 不会改动这里的选择。", "Used when AI Auto is off or no AI is connected. The AI never changes what you choose here."), [
+      [names.text, t("识别屏幕上的中文和英文。基础功能，不能单独关闭。", "Chinese and English. The core of Glance, always on."), el("span", "mut small", t("始终开启", "Always on"))],
+      feature("uia", names.uia, t("直接读取软件界面中的文字和开关状态，比图像识别更准确。资源占用低。", "More exact than reading the picture, and knows if a switch is on or off. Low usage.")),
+      feature("objects", names.objects, t("识别画面中的车辆、杯子、键盘等常见物体，结果会标注为推测。资源占用较高，首次开启需联网下载模型。", "Cars, cups, keyboards and other everyday things, marked as a guess. Higher usage; downloads a model the first time.")),
+      feature("motion", names.motion, t("用于第一人称游戏，检测角色移动和视角转动。资源占用较高，日常使用建议关闭，滚动网页可能被误判为转动。", "For first-person games: knows if the view moves or turns. Higher usage; turn it off otherwise, scrolling a page looks like turning."))]],
+    [t("性能", "Performance"), "", [
+      [t("性能模式", "Performance mode"), t("日常档占用较低，适合长时间运行；满载档提高物体识别频率，适合电脑空闲时使用。", "Everyday stays out of the way and is fine to leave on. Full power looks for objects more often, for when the PC is free."), power]]],
+    [t("AI 与隐私", "AI and privacy"), t("以下设置仅能由您更改，AI 无法修改。", "Only you can change these. The AI can't."), [
+      S.mode === "allow" ? [t("观察的软件", "Watched apps"), t(`仅观察 ${n} 个选中的软件，其他软件的内容不会被读取。`, `Only the ${n} chosen app(s) are read.`), plain(t("前往观察范围", "What to watch"), () => go("watch"))]
+        : [t("屏蔽的软件", "Hidden apps"), n ? t(`已屏蔽 ${n} 个软件，其内容不会被读取。`, `${n} app(s) are hidden and never read.`) : t("未屏蔽任何软件。", "No app is hidden."), plain(t("前往观察范围", "What to watch"), () => go("watch"))],
+      feature("mcp", t("AI 访问", "Let the AI ask"), t("允许 AI 助手查询屏幕内容，并回看最近的画面。查询到的文字和图片会发送给该助手的服务商（例如 Claude 对应 Anthropic）。关闭后「AI 自动」不可用。", "The AI can ask what is on screen and look back a few seconds. What it sees goes to the company behind it (for Claude, Anthropic). AI Auto needs this.")),
+      feature("push", t("状态变化提醒", "Tell the AI about changes"), t("切换软件、窗口标题变化等情况发生时，主动通知 AI 助手。每次通知都会消耗助手的使用额度。需同时开启「AI 访问」，目前仅支持以 channel 方式启动的 Claude Code。", "Tells the AI when you switch apps, a window title changes and so on. Every message uses some of your AI plan. Needs \"Let the AI ask\" on, and Claude Code started with channels.")),
+      feature("memory", t("长期记忆", "Long-term memory"), t("保留最近 30 天识别到的文字，让 AI 助手可以搜索以前看过的内容。文字只存储在本机，不保存图片；AI 搜索到的内容会发送给该助手的服务商。需同时开启「AI 访问」。", "Keeps the text of the last 30 days so the AI can search what you saw before. Stored on this PC only, no pictures; what the AI finds goes to the company behind it. Needs \"Let the AI ask\" on.")),
+      feature("log", t("保存记录", "Keep a log"), t("将识别到的文字保存为文件，仅存储在本机。", "Saves the text it sees to a file on this PC only."))]],
   ];
-  $("feats").replaceChildren(...rows.map(([id, name, desc, cost]) => {
-    const row = el("div", "feat"), text = el("div", "grow"), title = el("div", "", name);
-    title.style.fontWeight = 600;
-    text.append(title, el("div", "mut small", desc));
-    row.append(text, el("span", "mut small", cost));
-    if (id) {
-      const on = !!S.features[id], b = el("button", on ? "sw on" : "sw");
-      b.setAttribute("role", "switch");
-      b.setAttribute("aria-checked", on);
-      b.setAttribute("aria-label", name);
-      b.append(el("i"));
-      b.addEventListener("click", () => call("set_feature", id, !on));
-      row.append(b);
-    }
-    return row;
+  $("feats").replaceChildren(...groups.map(([title, note, rows]) => {
+    const box = el("div", "box group");
+    box.append(el("h2", "", title));
+    if (note) box.append(el("p", "mut small", note));
+    box.append(...rows.map((r) => tagRow(...r)));
+    return box;
   }));
   $("featNote").textContent = t("更改会自动保存。Glance 将重新启动几秒，然后按新设置运行。", "Saved right away. Glance pauses a few seconds, then goes on with the new settings.");
 }
@@ -262,13 +312,7 @@ function choice(name, options) { // options：[值, 文字]
   return box;
 }
 function onOff(name, label) {
-  const on = !!S.settings[name], b = el("button", on ? "sw on" : "sw");
-  b.setAttribute("role", "switch");
-  b.setAttribute("aria-checked", on);
-  b.setAttribute("aria-label", label);
-  b.append(el("i"));
-  b.addEventListener("click", () => call("set_option", name, !on));
-  return b;
+  return toggle(!!S.settings[name], label, () => call("set_option", name, !S.settings[name]));
 }
 function plain(text, act, disabled) {
   const b = el("button", "plain", text);
@@ -336,14 +380,91 @@ function renderSettings() {
   }));
 }
 
+let T = null, setKey = "video"; // T：标签页的内容。这一页有输入框，只在内容变了时重画，不跟着每秒的刷新走
+const WHERE = () => ({ bottom: t("下方居中", "Bottom, centered"), top: t("上方", "Top"), left: t("左侧", "Left side"), right: t("右侧", "Right side"), center: t("正中间", "Middle"),
+  sliding: t("横向飘过", "Slides across"), large: t("字号较大", "Large text"), long: t("较长的句子", "Long sentences"), control: t("按钮等控件", "Buttons and controls"), link: t("链接", "Links"), any: t("其余全部文字", "All other text") });
+async function tagCall(name, ...args) {
+  $("tagsError").hidden = true;
+  try {
+    T = await api[name](...args);
+    renderTags();
+  } catch (e) {
+    $("tagsError").textContent = t("操作未完成：", "Not done: ") + (e.message || e);
+    $("tagsError").hidden = false;
+  }
+}
+function select(options, value, label) { // options：[值, 文字]
+  const s = el("select");
+  s.setAttribute("aria-label", label);
+  s.append(...options.map(([v, text]) => { const o = el("option", "", text); o.value = v; return o; }));
+  if (value !== undefined) s.value = value;
+  return s;
+}
+function input(label) {
+  const i = el("input");
+  i.placeholder = label;
+  i.setAttribute("aria-label", label);
+  return i;
+}
+function tagRow(name, desc, ...controls) {
+  const row = el("div", "feat"), text = el("div", "grow"), head = el("div", "", name);
+  head.style.fontWeight = 600;
+  text.append(head);
+  if (desc) text.append(el("div", "mut small", desc));
+  row.append(text, ...controls);
+  return row;
+}
+function form(...parts) {
+  const f = el("div", "set feat");
+  f.append(...parts);
+  return f;
+}
+function renderTags() {
+  $("tagsTitle").textContent = t("标签", "Labels");
+  $("tagsHint").textContent = t("为不同软件选择标签组，识别到的文字会标明类型，例如字幕、弹幕、标题。无法确定的文字不标注。", "Pick a label group per app. Text gets marked with what it is, like subtitle or heading. When unsure it stays unmarked.");
+  const titles = T.sets.map((s) => [s.key, s.title]), app = select(T.apps.map((a) => [a.app, a.name]), undefined, t("软件", "App"));
+  const title = input(t("标题包含（可选）", "Title contains (optional)")), group = select(titles, undefined, t("标签组", "Label group"));
+  const nameOf = (a) => (T.apps.find((x) => x.app === a) || { name: a }).name;
+  $("tagApps").replaceChildren(el("h2", "", t("软件", "Apps")),
+    ...(T.rows.length ? T.rows.map((r, i) => tagRow(nameOf(r.app), r.title ? t("标题包含「", 'Title contains "') + r.title + t("」时使用", '"') : nameOf(r.app) === r.app ? "" : r.app,
+      select(titles, r.set, t("标签组", "Label group")), plain(t("移除", "Remove"), () => tagCall("drop_tag_app", i)))) : [el("p", "mut small", t("尚未为任何软件选择标签组。", "No app has a label group yet."))]),
+    form(app, title, group, plain(t("添加", "Add"), () => tagCall("add_tag_app", app.value, title.value, group.value), !T.apps.length)));
+  T.rows.forEach((r, i) => { const s = $("tagApps").querySelectorAll(".feat:not(.set) select")[i]; s.className = "pick"; s.addEventListener("change", () => tagCall("add_tag_app", r.app, r.title, s.value)); });
+  const cur = T.sets.find((s) => s.key === setKey) || T.sets[0], where = WHERE();
+  setKey = cur.key;
+  const save = (labels, moving = cur.moving) => tagCall("save_tag_set", cur.key, cur.title, moving, labels);
+  const tabs = el("div", "seg"), name = input(t("标签名称", "Label name")), place = select(Object.entries(where), undefined, t("判断方式", "How to tell")), fresh = input(t("新标签组名称", "New group name"));
+  tabs.style.cssText = "margin:12px 0;flex-wrap:wrap";
+  segment(tabs, T.sets.map((s) => [s.title, s.key === cur.key, () => { setKey = s.key; renderTags(); }]));
+  const add = plain(t("添加标签", "Add label"), () => { if (name.value.trim()) save([...cur.labels, { name: name.value, where: place.value }]); });
+  const rows = cur.labels.map((l, i) => tagRow(l.name, where[l.where], plain(t("移除", "Remove"), () => save(cur.labels.filter((_, j) => j !== i)))));
+  const moving = t("画面持续变化", "Moving picture"), sw = el("button", cur.moving ? "sw on" : "sw");
+  sw.append(el("i"));
+  sw.setAttribute("role", "switch");
+  sw.setAttribute("aria-checked", cur.moving);
+  sw.setAttribute("aria-label", moving);
+  sw.addEventListener("click", () => save(cur.labels, !cur.moving));
+  $("tagSets").replaceChildren(el("h2", "", t("标签组", "Label groups")), el("p", "mut small", t("从上到下依次判断，使用第一个符合的标签。", "Checked from top to bottom; the first match is used.")), tabs, ...rows,
+    form(name, place, add),
+    ...(cur.builtin ? (cur.changed ? [form(plain(t("恢复默认", "Restore defaults"), () => tagCall("drop_tag_set", cur.key)))] : [])
+      : [tagRow(moving, t("适用于视频和游戏。Glance 会更频繁地读取该软件，资源占用较高。", "For video and games. Reads that app more often and uses more."), sw), form(plain(t("删除此标签组", "Delete this group"), () => tagCall("drop_tag_set", cur.key)))]),
+    form(fresh, plain(t("新建标签组", "New group"), async () => {
+      if (!fresh.value.trim()) return;
+      const had = T.sets.map((s) => s.key);
+      await tagCall("save_tag_set", "", fresh.value, false, []);
+      const made = T.sets.find((s) => !had.includes(s.key));
+      if (made) { setKey = made.key; renderTags(); }
+    })));
+}
+
 let shown = "";
 function render() {
-  const now = JSON.stringify([S, page, monitors]);
+  const now = page === "tags" ? page + S.lang + S.settings?.theme : JSON.stringify([S, page, monitors]);
   if (now === shown) return; // 没变就不动页面，免得正要点的按钮被换掉
   shown = now;
   document.documentElement.dataset.theme = S.settings ? S.settings.theme : "system";
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
-  const names = { home: t("首页", "Home"), watch: t("观察范围", "What to watch"), feat: t("功能", "Features"), settings: t("设置", "Settings") };
+  const names = { home: t("首页", "Home"), watch: t("观察范围", "What to watch"), feat: t("高级设置", "Advanced"), tags: t("标签", "Labels"), settings: t("设置", "Settings") };
   $("nav").replaceChildren(...Object.entries(names).map(([id, name]) => {
     const b = el("button", id === page ? "on" : "", name);
     if (id === page) b.setAttribute("aria-current", "page");
@@ -351,12 +472,14 @@ function render() {
     return b;
   }));
   for (const id of Object.keys(names)) $(id).hidden = id !== page;
-  ({ home: renderHome, watch: renderWatch, feat: renderFeats, settings: renderSettings })[page]();
+  ({ home: renderHome, watch: renderWatch, feat: renderFeats, tags: () => T && renderTags(), settings: renderSettings })[page]();
 }
 function go(id) {
   page = id;
   render();
+  document.querySelector("main").scrollTop = 0;
   if (id === "watch") refreshCards();
+  if (id === "tags") tagCall("tags");
 }
 window.addEventListener("pywebviewready", async () => {
   api = window.pywebview.api;

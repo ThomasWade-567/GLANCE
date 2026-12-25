@@ -233,6 +233,35 @@ def test_grab_none_without_grabber():
     ctx = PluginContext("x", {}, logging.getLogger("x"), Dispatcher())
     assert ctx.grab() is None and ctx.scene() is None
 
+def test_turn_a_builtin_on_and_off_while_running():
+    class Plugin:
+        PLUGIN = {"events": ["focus", "lifecycle"]}
+
+        def __init__(self, options):
+            self.options, self.got, self.stopped = options, [], False
+            made.append(self)
+
+        def on_event(self, event):
+            self.got.append((event["type"], event.get("app")))
+
+        def shutdown(self):
+            self.stopped = True
+
+    made, disp, builtins = [], Dispatcher(), {"builtin:x": Plugin}
+    entries = [PluginEntry("builtin:x", enabled=False, options={"k": 1})]
+    for e in ({"type": "lifecycle", "state": "start"}, {"type": "focus", "app": "old.exe"}, {"type": "focus", "app": "a.exe"}):
+        disp.publish(e)
+    assert disp.turn("builtin:x", True, entries, builtins) and disp.turn("builtin:x", True, entries, builtins)
+    disp.publish({"type": "focus", "app": "b.exe"})
+    assert wait_until(lambda: len(made[0].got) == 3)
+    assert made[0].got == [("lifecycle", None), ("focus", "a.exe"), ("focus", "b.exe")]  # 先补上开着之前的
+    assert made[0].options == {"k": 1} and len(made) == 1 and not entries[0].enabled
+    assert disp.turn("builtin:x", False, entries, builtins) and made[0].stopped and not disp.runners
+    assert disp.turn("builtin:x", True, [], builtins) and made[1].options == {}
+    assert not disp.turn("builtin:nope", True, [], builtins)
+    disp.shutdown()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

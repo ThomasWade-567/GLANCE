@@ -33,6 +33,8 @@ Events with a position (`bbox` and `screen`) also have:
 
 `text`, `icon`, `rule`, `uia`, `focus`, `window` and `model` events have `text`: one sentence a language model can read directly. For `text` events it is the line that was read; for `icon`, `focus` and `window` it is generated since v0.4, e.g. "Icon gold_coin appeared (top-right)", "Switched to chrome.exe", in the interface language (Chinese or English).
 
+Codes, passwords, keys, card and ID numbers in every text field of an event are replaced by `●●●●●●` (since v0.6.5, see `glance/mask.py`); a `text` line that is masked entirely sends no event.
+
 Coordinates are physical screen pixels on the virtual desktop: the main screen's top-left corner is (0,0); other screens can have negative coordinates. Screen numbers start at 1 (main screen).
 
 ## Event types
@@ -47,6 +49,8 @@ Coordinates are physical screen pixels on the virtual desktop: the main screen's
 | `region` | string | Where on that screen, as a 3×3 grid: `top_left`, `top`, `top_right`, `left`, `center`, `right`, `bottom_left`, `bottom`, `bottom_right` |
 | `app` | string | Program name of the window under the text, e.g. `chrome.exe`; `""` if unknown |
 | `confidence` | float | OCR confidence 0–1 (optional; for joined lines, the lowest of the parts) |
+| `tag` | string | New in v0.6.5 (optional): what the text is, e.g. `subtitle`, from the label group chosen for this app; left out when there is none or GLANCE is unsure |
+| `delay` | float | New in v0.6.5: seconds from capturing the new picture of this place to reporting the line |
 
 The same text (ignoring spaces) is sent at most once per 60 seconds. From v0.4 this is the event layer's default `"dedupe_s": {"core:ocr": 60}` and can be changed.
 
@@ -100,6 +104,7 @@ Only when `glance-config.json` has `"uia": {"enabled": true}` (Windows only). Re
 | `bbox` | [int, int, int, int] | The control's area `[x, y, w, h]`, virtual desktop coordinates |
 | `screen` | int | Screen number |
 | `region` | string | 3x3 grid label |
+| `tag` | string | New in v0.6.5 (optional): what the text is, e.g. `subtitle`, from the label group chosen for this app; left out when there is none or GLANCE is unsure |
 
 `name` and `value` are each at most 500 characters; longer ones are cut and end with "…".
 
@@ -112,6 +117,8 @@ Only when `glance-config.json` has `"uia": {"enabled": true}` (Windows only). Re
 | `screen` | int | Screen the window's center is on |
 | `retitled` | bool | New in v0.5: `true` when the window didn't change and only its title did (e.g. Notepad after saving), once the new title has held for 1 s; left out on a real switch. Not sent for hidden programs or when `focus_title` is off |
 | `closed` | string | New in v0.5: the previous foreground window was closed (or hidden, e.g. to the tray), like `"notepad.exe — hello.txt - Notepad"`; sent with the next `focus`. Hidden programs: program name only. Left out when nothing closed. A window on another virtual desktop doesn't count |
+
+`focus` for the black window GLANCE itself prints in has `app` set to `glance-console` and no title; nothing in that window is read.
 | `text` | string | New in v0.4: e.g. "Switched to chrome.exe: New Tab"; just the program name when there is no title |
 
 ### `window`: a chosen window appeared on, or moved to, a screen
@@ -203,6 +210,26 @@ Sent by `builtin:mcp` (`source: "builtin:mcp"`, `priority: "high"`) for MCP push
 | `app` | string | The foreground app now |
 | `text` | string | What changed, e.g. `now: game.exe — Block Game (was explorer.exe) \| looks like: game`, `moving: forward`, `stopped moving`, `window title: …` |
 
+### `watch`: something being watched ended (new in v0.6.5)
+
+Sent by `builtin:mcp` (`source: "builtin:mcp"`, `priority: "high"`) once when a `watch` ends: the text appeared or disappeared, it gave up, or the window was closed. Not sent when it is cancelled.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `watch` | int | Number of the watch |
+| `app` | string | The program that was watched |
+| `text` | string | What happened, e.g. `watch 1 done: "Download complete" appeared in chrome.exe at (820,140), …` |
+
+### `features`: who is connected and what is on (new in v0.6.5)
+
+Sent by `builtin:mcp`, `priority: "low"`, once at start and whenever it changes. The GUI shows it on Home.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ai` | list | Names of the connected AI assistants, may be empty |
+| `on` | list | Which of `uia`, `objects` and `motion` are on; empty when the AI may not change them (`"ai_auto": false`) |
+| `text` | string | e.g. `AI connected: Claude Code; on: text, objects` |
+
 ### `digest`: a summary of minor events (new in v0.4)
 
 Only when `event_layer` is set in `glance-config.json`. Every `digest_s` seconds (default 30) the `low` events with a `text` from that time are packed into one; if there were none, nothing is sent. `source` is `core:eventlayer`, `priority` is `normal`. Plugins that set `"min_priority"` get it too.
@@ -231,13 +258,15 @@ With `merge_s` set in the event layer, events of one type from one source within
 
 ### `stats`: performance numbers (new in v0.3)
 
-One every 10 seconds. Not shown on the console or in the text log; present in the `jsonl` log. Numbers are averages or counts over those 10 seconds.
+One every 10 seconds, plus one when stopping (from v0.6.5, for the last few seconds). Not shown on the console or in the text log; present in the `jsonl` log. Numbers are averages or counts over that time.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `fps` | float | Frames captured per second |
 | `dropped_frames` | int | Frames captured but overwritten by a newer one before change detection looked at them |
 | `dropped_regions` | int | Regions dropped because too many were waiting for OCR |
+| `replaced_regions` | int | New in v0.6.5: unread regions replaced by a newer picture of the same place (not lost: the newer one is read); absent unless `"ocr"` is `"full"` |
+| `ocr_regions` | int | New in v0.6.5: regions that arrived for OCR; absent unless `"ocr"` is `"full"` |
 | `ocr_queue` | int | Regions still waiting for OCR right now |
 | `capture_ms` | float | Average milliseconds per frame for capture (including blacking out) |
 | `detect_ms` | float | Average milliseconds per frame for change detection |

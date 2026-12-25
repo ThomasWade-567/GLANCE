@@ -9,7 +9,7 @@ import numpy as np
 
 from glance.picker import APPS, HIDE, SCREEN, Choice, card_text, main_window, open_apps, png_base64, shorten, thumbnail
 from glance.selection import ALLOW, DENY, Selection
-from glance.windows import Window
+from glance.windows import OWN_CONSOLE, Window
 
 
 def test_open_apps_skips_tools_and_picker():
@@ -20,6 +20,7 @@ def test_open_apps_skips_tools_and_picker():
         Window("文档 1", "word.exe", (0, 0, 10, 10)),
         Window("文档 2", "word.exe", (0, 0, 50, 50)),
         Window("设置", "systemsettings.exe", (0, 0, 10, 10)),
+        Window("命令提示符", OWN_CONSOLE, (0, 0, 10, 10)),
         Window("Glance 明眸 - 聊天", "chat.exe", (0, 0, 10, 10)),  # 标题碰巧一样的别的软件要留着
     ]
     apps = open_apps(wins, own="python.exe")

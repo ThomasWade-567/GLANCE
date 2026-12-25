@@ -36,9 +36,9 @@ git clone https://github.com/ThomasWade-567/glance.git
 
 打开 `glance` 文件夹，双击 **`start.bat`**。
 
-第一次会建一个专用的 Python 环境（`.venv` 文件夹，相当于一个独立的「Python 小房间」，里面装的库不影响电脑上的其他程序），安装需要的库，再下载 OCR 模型。要几分钟，需要联网。以后启动只要几秒。
+第一次会建一个专用的 Python 环境（`.venv` 文件夹，相当于一个独立的「Python 小房间」，里面装的库不影响电脑上的其他程序），并安装需要的库。要几分钟，需要联网。以后启动只要几秒。
 
-检查：弹出「选择要观察的窗口」就成功了。里面怎么选、输出怎么看，见 [README](../README.zh-CN.md#选择要观察的窗口)。
+检查：黑窗口自己关掉，打开了 Glance 的窗口，右下角有眼睛图标，就成功了。怎么用见 [README](../README.zh-CN.md#图形界面)。
 
 以后想更新到最新代码：在 `glance` 文件夹里运行 `git pull`，再双击 `start.bat`。
 

@@ -194,6 +194,23 @@ def test_pipeline_follow_up_read_after_focus():
     assert len(reader.reads) == 2, reader.reads  # 切到窗口时读一次，0.3 秒后补读一次，之后画面不变就不读
 
 
+def test_uia_can_be_turned_on_and_off_while_running():
+    reader, events = FakeReader(), []
+    pipe = make([FakeSource()], Selection(DENY, []), FakeOCR, Emitter(events.append), fake_win([EDITOR], fg=1), uia=reader)
+    pipe.uia_on = False
+    pipe.start()
+    time.sleep(0.4)
+    assert not reader.reads and pipe.stats().uia_ms is None
+    for n in (1, 2):  # 每次打开都从头读，把现在有的控件都发一遍
+        pipe.uia_on = True
+        time.sleep(0.5)
+        assert len([e for e in events if e["type"] == "uia"]) == n
+        pipe.uia_on = False
+        time.sleep(0.3)
+    pipe.stop()
+    pipe.check()
+
+
 def test_uia_error_does_not_stop_glance():
     class Broken(FakeReader):
         def read(self, hwnd, visible):

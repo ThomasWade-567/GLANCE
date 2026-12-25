@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 
+from glance.backends import Frame
 from glance.confirm import Confirmer
 from glance.events import Emitter
 from glance.layout import Line
@@ -108,10 +109,11 @@ def run_loop(confirm, regions, results, latest):
     ocr = SequenceOCR(results)
     pipe = make([FakeBackend()], sel, lambda: ocr, Emitter(events.append), fake_win([EDITOR]), ocr_confirm=confirm)
     pipe._latest = Captured(9, latest, 0.0, [EDITOR], None)
-    for pixels in regions:
-        pipe.regions.put(Region(1, pixels, 0, 0, [EDITOR], sel.keeps, time.time()))
     t = threading.Thread(target=pipe._ocr_loop, args=(ocr,), daemon=True)
     t.start()
+    for pixels in regions:
+        pipe.regions.put(Region(1, pixels, 0, 0, [EDITOR], sel.keeps, time.time()))
+        time.sleep(0.05)  # 读完一块再放下一块，不然还没读的会被换掉
     time.sleep(0.4)
     pipe._stop.set()
     t.join(1)
@@ -127,6 +129,45 @@ def test_pipeline_drops_flash():
     results = [[Line("He1lo wor1d", 10, 10, 60, 20, score=0.6)], [Line("Hello world", 10, 10, 60, 20, score=0.9)]]
     assert run_loop(2, [a, b], results, latest) == ["Hello world"]
     assert run_loop(1, [a, b], [list(r) for r in results], latest) == ["He1lo wor1d", "Hello world"], "1 = 不确认"
+
+
+def test_settled_read_counts_as_two_rounds():
+    assert Confirmer(2).read(RECT, [("Hello", BOX, crop(FRAME), "a")], 0.0, rounds=2) == ["a"]
+
+
+class SlowOCR:
+    """识别要很久；读出来的字由画面的亮度决定。"""
+
+    def read(self, img):
+        time.sleep(0.4)
+        return [Line({50: "First page", 100: "Second page"}.get(int(img[15, 15, 0]), "Moving text"), 10, 10, 60, 20, score=0.9)]
+
+
+def slow_texts(frame_at, seconds):
+    """frame_at(秒) 给出那一刻的画面；返回报出来的字。"""
+    t0 = time.monotonic()
+
+    class Screen(FakeBackend):
+        def latest(self):
+            return Frame(np.full((100, 200, 3), frame_at(time.monotonic() - t0), np.uint8), time.monotonic())
+
+    events = []
+    pipe = make([Screen()], Selection(DENY, []), SlowOCR, Emitter(events.append), fake_win([EDITOR]))
+    pipe.start()
+    time.sleep(seconds)
+    pipe.stop()
+    pipe.check()
+    return [e["text"] for e in events if e["type"] == "text"]
+
+
+def test_text_read_after_the_picture_changed_is_kept():
+    """识别比翻页慢：读完时画面已经换了，读对的字也要报。"""
+    assert slow_texts(lambda t: 50 if t < 0.35 else 100, 1.6) == ["First page", "Second page"]
+
+
+def test_moving_picture_is_read_twice():
+    """画面一直在动、停不稳：隔一会儿再读一遍，两遍一样就报。"""
+    assert "Moving text" in slow_texts(lambda t: 120 + int(t * 50) % 2 * 40, 3.4)
 
 
 if __name__ == "__main__":

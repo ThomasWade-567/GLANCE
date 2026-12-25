@@ -66,6 +66,8 @@ class TextOutput:
             self._line(event, str(event.get("text", "")))
         elif kind == "state":
             self._line(event, tr("状态变了：{t}", "State changed: {t}", t=event.get("text", "")))
+        elif kind == "watch":
+            self._line(event, tr("盯着的事：{t}", "Watch: {t}", t=event.get("text", "")))
         elif kind == "window":
             desc = self.screens.get(event["screen"], screen_label(event["screen"]))
             if event["moved"]:
@@ -87,7 +89,7 @@ class TextOutput:
         elif kind == "text":
             x, y, w, h = event["bbox"]
             # 坐标是这行字的中心点
-            self._line(event, f"{self._where(event)} ({x + w // 2},{y + h // 2}) {event['text']}")
+            self._line(event, f"{self._where(event)} ({x + w // 2},{y + h // 2}) " + (tr("{t}：", "{t}: ", t=event["tag"]) if event.get("tag") else "") + event["text"])
 
     def _where(self, event: dict) -> str:
         """如「右上」，多块屏幕时「屏幕2 右上」。"""

@@ -332,7 +332,7 @@ def main(argv: list[str] | None = None) -> None:
     workers = ocr_workers(config)
     allow = sel.mode == selection.ALLOW
     names = backends.WINDOW_BACKENDS if allow else backends.SCREEN_BACKENDS
-    print(tr("正在加载 OCR 模型（第一次运行会自动下载，请稍等）...", "Loading OCR models (downloaded automatically on the first run, please wait)..."))
+    print(tr("正在加载 OCR 模型...", "Loading OCR models..."))
     mode = tr("白名单", "Allow") if allow else tr("黑名单", "Deny")
     print(tr("{m}模式，每种截屏方式跑 {s:g} 秒。测的时候请一直滚动网页或拖动窗口，让画面一直有变化。",
              "{m} mode, {s:g} seconds per capture method. Keep scrolling a web page or dragging a window so the screen keeps changing.",

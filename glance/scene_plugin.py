@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 
 from .i18n import tr
+from .mask import mask
 from .model_plugin import MAX_SIDE, Model, USAGE_FILE, changed_fraction, encode_jpeg, thumb
 
 FRAMES = 4  # 每轮最多送几张图
@@ -113,7 +114,7 @@ def describe(event: dict) -> str:
     kind = event.get("type")
     app = event.get("app") or ""
     if kind == "text":
-        return tr("文字（{a}）：{t}", "Text ({a}): {t}", a=app or "?", t=event.get("text", ""))
+        return tr("{k}（{a}）：{t}", "{k} ({a}): {t}", k=event.get("tag") or tr("文字", "Text"), a=app or "?", t=event.get("text", ""))
     if kind == "icon":
         if event.get("state") == "appear":
             return tr("图标 {n} 出现", "Icon {n} appeared", n=event.get("name", ""))
@@ -295,6 +296,7 @@ class ScenePlugin:
         self.tokens_in += model.last_tokens[0]
         self.latency_ms += latency
         same, summary, changes = parse_scene(text)
+        summary, changes = mask(summary), mask(changes)  # 留着给下一轮提示词和 glance ask 用
         prev = self.latest()
         if prev is not None and (same or summary == prev["summary"]):
             return 0.0
@@ -387,6 +389,7 @@ class ScenePlugin:
         if result is None:
             return {"error": tr("调用 {k} 失败，详情见 Glance 窗口", "Calling {k} failed; see the GLANCE window for details", k=model.key)}
         text, latency, cost = result
+        text = mask(text)  # 模型看的是图，可能把验证码念出来；这条回答不经过事件就直接返回
         ctx.emit("model", text=text, trigger="ask", question=question, provider=model.provider.name,
                  model=model.provider.model, latency_ms=latency, cost_usd=round(cost, 6))
         return {"answer": text}

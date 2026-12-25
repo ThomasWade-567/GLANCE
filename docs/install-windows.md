@@ -36,9 +36,9 @@ A `glance` folder will appear on your desktop.
 
 Open the `glance` folder and double-click **`start.bat`**.
 
-The first time, it creates a private Python environment (the `.venv` folder: a separate "Python room" whose libraries don't affect anything else on your computer), installs the libraries, and downloads the OCR models. This takes a few minutes and needs internet. Later starts take a few seconds.
+The first time, it creates a private Python environment (the `.venv` folder: a separate "Python room" whose libraries don't affect anything else on your computer), and installs the libraries. This takes a few minutes and needs internet. Later starts take a few seconds.
 
-Check: a window titled `Choose windows to watch` opens (in Chinese, `选择要观察的窗口`, on a Chinese Windows). What to do there, and how to read the output, is in the [README](../README.md#choose-which-windows-to-watch).
+Check: the black window closes and the GLANCE window opens, with an eye icon next to the clock. What to do there is in the [README](../README.md#the-window-gui).
 
 To get the newest code later, run `git pull` inside the `glance` folder, then double-click `start.bat` again.
 

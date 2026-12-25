@@ -19,7 +19,7 @@
 - 模型的输入只有 384×384，整块屏幕缩下去小东西就没了，所以默认除了整张看一次，再切成 2×2 块（互相重叠）分别看，
   一共跑 5 次模型，再把重复的框合并（tiles: 1 = 只看整张，快 5 倍；3 = 3×3 块，更细更慢）。
 - names（可选，第 2 步）：用 SigLIP 2 再看一眼每个框，起自定义名字（80 类以外的东西）；recheck：认出「其实是窗口/界面」的框丢掉。
-  写了 names 就自动 recheck。描述人的名字会报错（公平原则）。
+  写了 names 就自动 recheck；都没写时，日常档、模型在显卡上跑就默认 recheck（"recheck": false 关掉）。描述人的名字会报错（公平原则）。
 - 已知不足：很小的东西（小图标、远处的东西）还是看不到；COCO 只有 80 类，
   游戏里的大部分东西不在里面。
 - 跟踪（第 3 步，track，默认开）：给每个东西编号，哪个出现了、往哪移动了、哪个消失了，写在 object 事件的 changes 里
@@ -95,7 +95,8 @@ ZOOM_GAP = 1.0  # 和这么多秒以前的画面比，看哪里在动（隔太�
 ZOOM_AGAIN = 2.0  # 放大看过、没认出东西的地方，这么多秒内不再看（动画、光标一直在变，不能一直为它跑模型）
 LOOK_TILES = 800  # MCP 的 look_at 指定的一块，长边超过这么多像素时也分块看（nano 的输入只有 384）
 ZOOM_KEEP = 1.0  # 放大后认出的东西动了，这么多秒都没再认出来，就不找它了
-MIN_GAP = 5.0  # 两个 object 事件之间至少隔这么多秒，中间的变化合成一条（看视频、开车时东西来来去去，不合并每分钟五十多条）
+MIN_GAP = 5.0  # 两个 object 事件之间至少隔这么多秒，中间的变化合成一条（看视频、开车时东西来来去去，不合并每分钟五十多条）。
+# 新出现的一类东西只和它自己上次报的时间比，不等别的东西：只露面一两秒的，等完就报不出来了
 WINDOW_LIKE = frozenset({"tv", "laptop"})  # 检测器常把整个浏览器、播放器窗口认成这两样
 WINDOW_SHARE = 0.3  # 它们占屏幕这么大一块时当作误报
 ZOOM_CHECK = 3.0  # 放大后认出的东西停着不动时，隔这么多秒也重新认一次：暗画面里换了场景，看起来也像「没变」
@@ -591,6 +592,7 @@ class ObjectsPlugin:
         self.names = parse_names(options["names"]) if options.get("names") else []
         self.replaces = parse_replaces(options.get("names"))
         self.recheck = bool(options.get("recheck", bool(self.names)))
+        self.auto_recheck = "recheck" not in options and not self.names and not full  # 日常档、模型在显卡上跑时，加载后自动打开
         self.name_score = float(options.get("name_score", NAME_SCORE))
         self.propose_score = float(options.get("propose_score", PROPOSE_SCORE))
         self.siglip_dir = Path(options.get("siglip_dir") or Path("models") / SIGLIP_NAME)
@@ -613,6 +615,8 @@ class ObjectsPlugin:
         self.last_names: str | None = None  # 上一个事件的 names（确切数目）
         self.min_gap = max(float(options.get("min_gap_s", MIN_GAP)), 0.0)
         self.told_at = float("-inf")  # 上一个事件的时间
+        self.named_at: dict[str, float] = {}  # 每一类东西上次报出去的时间
+        self.new_kind = False  # 刚出现了一类东西，而且最近 min_gap 秒没报过它
         self.held: list[dict] = []  # 还没报出去的变化
         self.held_set = False  # 「看到了什么」变了，还没报出去
         self.last_thumb = None
@@ -676,7 +680,9 @@ class ObjectsPlugin:
                 download(self.siglip_dir, log=self.ctx.log.info)
             started = time.perf_counter()
             self.detector = self.factory()
-            if self.names or self.recheck:
+            if self.auto_recheck and getattr(self.detector, "device", "CPU") != "CPU":
+                self._auto_recheck()
+            elif self.names or self.recheck:
                 self.namer = self.namer_factory(self.detector)
             if self.full and getattr(self.detector, "device", "CPU") != "CPU":
                 self._use_gpu_pace()
@@ -689,6 +695,18 @@ class ObjectsPlugin:
                           getattr(self.detector, "device", "?"), time.perf_counter() - started)
         return True
 
+    def _auto_recheck(self) -> None:
+        """没写 recheck、模型在显卡上跑：打开复查。复查的模型用不了时照常认东西，只是不复查。"""
+        try:
+            if any(not (self.siglip_dir / n).is_file() for n in SIGLIP_FILES):
+                if not self.download:
+                    return
+                download(self.siglip_dir, log=self.ctx.log.info)
+            self.namer = self.namer_factory(self.detector)
+            self.recheck = True
+        except Exception as e:
+            self.ctx.log.warning(tr("物体插件：复查用不了，不复查继续认：%s", "Objects plugin: re-check unavailable, going on without it: %s"), e)
+
     def _use_gpu_pace(self) -> None:
         """模型在显卡上跑：看得更勤。"""
         if "every_s" not in self.user_set:
@@ -700,13 +718,16 @@ class ObjectsPlugin:
             self.tracker.confirm, self.tracker.gone, self.tracker.fast = self.confirm, self.gone, self.every <= 0.5
 
     def _loop(self) -> None:
-        if not self.load():
-            return
-        while not self._stop.is_set():
-            started = time.monotonic()
-            self.step()
-            self._wake.wait(max(self.every - (time.monotonic() - started), 0))
-            self._wake.clear()
+        try:
+            if not self.load():
+                return
+            while not self._stop.is_set():
+                started = time.monotonic()
+                self.step()
+                self._wake.wait(max(self.every - (time.monotonic() - started), 0))
+                self._wake.clear()
+        finally:  # 运行中途也会被关掉（AI 自动）：CPU 上的模型马上放掉内存；显卡上的留着下次用（见 gpu.py）
+            self.detector = self.namer = None
 
     def step(self) -> None:
         """看一次画面（测试里直接调用它）。"""
@@ -810,6 +831,7 @@ class ObjectsPlugin:
         self.last_gray = self.pan_from = None
         self.base = []
         self.held, self.held_set, self.told_at = [], False, float("-inf")
+        self.named_at, self.new_kind = {}, False
         if self.zoom is not None:
             self.zoom.reset()
         if self.tracker is not None:
@@ -842,9 +864,11 @@ class ObjectsPlugin:
         if not self.held and not self.held_set:
             return
         now = self.ctx.now()
-        if now - self.told_at < self.min_gap and not any(c["change"] in ("left", "taken") for c in self.held):  # 包的事不等
+        urgent = self.new_kind or any(c["change"] in ("left", "taken") for c in self.held)  # 新的一类东西、包的事不等
+        if now - self.told_at < self.min_gap and not urgent:
             return
         changes, new_set, self.held, self.held_set = self.held, self.held_set, [], False
+        self.new_kind = False
         if self.tracker is not None:  # 等的时候又跟丢了的，不说它出现
             here = {o["id"] for o in self.tracker.confirmed()}
             changes = [c for c in changes if c["change"] != "appear" or c["id"] in here]
@@ -853,6 +877,7 @@ class ObjectsPlugin:
         if not changes and seen == (self.last_names or ""):  # 变了又变回去了
             return
         self.told_at = now
+        self.named_at.update(dict.fromkeys({*self.levels, *(o["name"] for o in objects)}, now))
         previous, self.last_names = self.last_names, seen
         what = tr("；", "; ").join(change_text(c) for c in changes)
         if not new_set and what:  # 还是这些东西，只是动了
@@ -897,6 +922,8 @@ class ObjectsPlugin:
                 self.levels.pop(name)
             if not (name in CARRIED and (now.get("person") or self.levels.get("person"))):  # 路人的包多了少了不用说
                 news = True
+                if not old and self.ctx.now() - self.named_at.get(name, float("-inf")) >= self.min_gap:
+                    self.new_kind = True
         return news
 
     def _settled(self, objects: list[dict]) -> list[dict]:

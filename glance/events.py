@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, ClassVar
 
 from .i18n import tr
+from .mask import mask_event
 
 SCHEMA = 1  # 事件格式的主版本号；只有不兼容的改动才会加 1
 
@@ -96,6 +97,8 @@ class TextEvent(Event):
     region: str  # 九宫格标签，如 "top_right"（在这块屏幕内算）
     app: str = ""  # 文字所在窗口的程序名，如 "chrome.exe"；查不到为 ""
     confidence: float | None = None  # OCR 置信度 0~1；没有就不输出
+    tag: str | None = None  # 内容标签，如 "字幕"（v0.6.5，见 tags.py）；没有或拿不准就不输出
+    delay: float | None = None  # 从截到这个地方的新画面，到报出这行字，过了几秒（v0.6.5）
 
 
 @dataclass(kw_only=True)
@@ -155,6 +158,7 @@ class UiaEvent(Event):
     screen: int
     region: str  # 九宫格标签
     text: str | None = None  # 不填自动生成，如「notepad.exe 的按钮：保存」
+    tag: str | None = None  # 内容标签（v0.6.5），和 text 事件一样
 
     def describe(self) -> str:
         from .uia import role_label, state_label
@@ -338,6 +342,8 @@ class StatsEvent(Event):
     icon_timeouts: int | None = None  # 找图标超过 20 毫秒、没找完就跳过的区域数（同上）
     rule_ms: float | None = None  # 平均每轮检查规则包用了多少毫秒（没启用规则包时没有这个字段）
     ocr_reused: int | None = None  # 和最近识别过的区域一模一样、直接用了上次结果的区域数（不做整屏 OCR 时没有这个字段）
+    ocr_regions: int | None = None  # 一共来了多少个要 OCR 的区域（同上）
+    replaced_regions: int | None = None  # 还没识别、同一个地方就有了新画面，被换掉的区域数（同上）
     uia_ms: float | None = None  # 平均每次 UIA 读窗口用了多少毫秒（没开 UIA 时没有这个字段）
     uia_limits: int | None = None  # UIA 读的时候碰到上限（控件太多、太深、太慢）的次数（同上）
     # 下面这些由 perf.Meter 量（只有 Windows 上有）
@@ -352,6 +358,7 @@ class Emitter:
     """把事件交给事件层（eventlayer.py），再编上序号，转成 dict 交给输出（sink）。
 
     可以传 Event 对象，也可以传已经是 dict 的事件（插件用 ctx.emit 发的就是 dict）。
+    所有事件都从这里过，所以验证码、密钥也在这里遮（见 mask.py）：日志、插件、AI 拿到的都是遮过的。
     序号在事件层之后才编：被去重、防抖拦下的事件不占序号。
 
     截屏、识别等好几个线程都会发事件。这里加锁，保证序号不重复，
@@ -370,7 +377,7 @@ class Emitter:
 
     def __call__(self, event: Event | dict) -> None:
         with self._lock:
-            d = dict(event) if isinstance(event, dict) else event.to_dict()
+            d = mask_event(event if isinstance(event, dict) else event.to_dict())
             self._send(self.layer.push(d) if self.layer is not None else [d])
 
     def tick(self, now: float | None = None) -> None:

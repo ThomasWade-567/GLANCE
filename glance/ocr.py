@@ -15,14 +15,17 @@ CPU 时间少 76%~84%，认出的字和 v0.3 一样（中文小字反而更准�
 - "ocr"："full"（默认，整屏变化区域都识别）/ "rules"（只做规则包里的 ocr 规则）/ "off"（完全不做 OCR）
 - "ocr_reread"：置信度低于这个值的行，从原图裁出来放大 2 倍再认一次，取把握高的那次（默认 0.8；0 = 不重读）。
   每次识别最多重读 REREAD_MAX 行（每行只做识别、不找文字，几毫秒）。
+- "ocr_device"："auto"（默认，装了显卡版 onnxruntime 就用显卡，见 gpu.bat）/ "cpu"。显卡上整屏识别从几秒变成不到一秒。
 - "ocr_confirm"：一行字要连续几轮都看到才报（默认 2；1 = 不确认，读到就报）。逻辑在 confirm.py。
 """
 
+import logging
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
+from . import gpu
 from .i18n import tr
 from .layout import Line, merge_lines
 
@@ -34,7 +37,10 @@ SPLIT_GAP = 0.5
 # 以省略号结尾的词（如「Counter-Str...」）是被截断的名字，后面一定是另一段。
 ELLIPSIS = ("...", "…", "..")
 
+log = logging.getLogger("glance.ocr")
+
 MODES = ("full", "rules", "off")
+DEVICES = ("auto", "cpu")
 DEFAULT_MIN_SIDE = 736  # RapidOCR 自带的值（Det.limit_side_len，limit_type = min）
 DEFAULT_THREADS = 4
 MAX_SIDE = 2000  # RapidOCR 的 Global.max_side_len：更大的图先缩小到这么大
@@ -56,9 +62,10 @@ class Settings:
     min_side: int = 0  # 找文字前把短边放大到至少这么多像素；0 = 不放大
     reread: float = DEFAULT_REREAD  # 置信度低于这个的行放大重读；0 = 不重读
     confirm: int = DEFAULT_CONFIRM  # 一行字连续几轮看到才报；1 = 读到就报
+    device: str = "auto"  # auto = 有显卡版 onnxruntime 就用显卡；cpu = 只用处理器
 
 
-V03 = Settings(threads=None, cls=True, mode="full", min_side=DEFAULT_MIN_SIDE, reread=0.0, confirm=1)
+V03 = Settings(threads=None, cls=True, mode="full", min_side=DEFAULT_MIN_SIDE, reread=0.0, confirm=1, device="cpu")
 
 
 def settings(config: dict) -> Settings:
@@ -97,33 +104,55 @@ def settings(config: dict) -> Settings:
                             "ocr_confirm in glance-config.json must be a whole number of 1 or more (1 = no confirming), not {v!r}",
                             v=confirm))
     s.confirm = confirm
+    device = config.get("ocr_device", s.device)
+    if device not in DEVICES:
+        raise ValueError(tr('glance-config.json 里的 ocr_device 只能是 "auto" 或 "cpu"，现在是 {v!r}',
+                            'ocr_device in glance-config.json must be "auto" or "cpu", not {v!r}', v=device))
+    s.device = device
     return s
 
 
-def _no_spinning() -> None:
-    """让 onnxruntime 的线程没活时睡觉，不空转等下一次：识别一小块、歇一会儿、再识别时，空转白占好几个 CPU 核。
-    RapidOCR 没有这个设置，只能在它建模型时补上；它以后改了写法，就照原样用。"""
+def _patch_rapidocr() -> bool:
+    """RapidOCR 没有的两个设置，只能在它建模型时补上。返回补上了没有（它以后改了写法就补不上，这时不要用显卡）。
+
+    1. 让 onnxruntime 的线程没活时睡觉，不空转等下一次：识别一小块、歇一会儿、再识别时，空转白占好几个 CPU 核。
+    2. 在显卡上建模型、跑模型时拿着大家共用的锁（见 gpu.py）。"""
     try:
-        from rapidocr.inference_engine.onnxruntime.main import OrtInferSession
+        from rapidocr.inference_engine.onnxruntime.main import OrtInferSession, ProviderConfig
 
         original = OrtInferSession._init_sess_opts
+        create = OrtInferSession.__init__
+        dml_options = ProviderConfig.dml_ep_cfg
     except (ImportError, AttributeError):
-        return
+        return False
     if getattr(original, "no_spinning", False):
-        return
+        return True
 
     def options(cfg):
         opts = original(cfg)
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        if cfg.get("use_dml"):
+            opts.enable_mem_pattern = False  # DirectML 要求关掉
         return opts
+
+    def init(self, cfg):
+        with gpu.LOCK:
+            create(self, cfg)
+            if cfg.engine_cfg.get("use_dml") and gpu.DML not in self.session.get_providers():
+                log.warning(tr("识别文字没能用上显卡，这次用 CPU", "Could not read text on the GPU, using the CPU this time"))
+            self.session = gpu.guard(self.session)
 
     options.no_spinning = True
     OrtInferSession._init_sess_opts = staticmethod(options)
+    OrtInferSession.__init__ = init
+    # onnxruntime 只认普通的 dict；RapidOCR 3.10 给的是它自己的配置对象，会悄悄退回 CPU
+    ProviderConfig.dml_ep_cfg = lambda self: dict(dml_options(self))
+    return True
 
 
 class OCR:
     def __init__(self, min_score: float = 0.5, threads: int | None = None, cls: bool = True,
-                 min_side: int = DEFAULT_MIN_SIDE, reread: float = 0.0):
+                 min_side: int = DEFAULT_MIN_SIDE, reread: float = 0.0, device: str = "cpu"):
         from rapidocr import RapidOCR  # 加载较慢，放到这里
 
         params = {"Global.log_level": "error",  # 关掉它的啰嗦日志（包括「没检测到文字」的提示）
@@ -135,21 +164,39 @@ class OCR:
             params["Det.limit_side_len"] = MAX_SIDE
         elif min_side != DEFAULT_MIN_SIDE:
             params["Det.limit_side_len"] = min_side
-        _no_spinning()
-        self._engine = RapidOCR(params=params)
+        self.gpu = _patch_rapidocr() and device == "auto" and gpu.available()
+        if self.gpu:
+            params["EngineConfig.onnxruntime.use_dml"] = True
+            params["EngineConfig.onnxruntime.dml_ep_cfg"] = {"performance_preference": "high_performance", "device_filter": "gpu"}
+        self._make = lambda: RapidOCR(params=params)
+        self._params = params
+        self._engine = self._make()
         self.min_score = min_score
         self.cls = cls
         self.reread = reread  # 置信度低于这个的行放大重读；0 = 不重读
 
     @classmethod
     def from_settings(cls, s: Settings, min_score: float = 0.5) -> "OCR":
-        return cls(min_score, threads=s.threads, cls=s.cls, min_side=s.min_side, reread=s.reread)
+        return cls(min_score, threads=s.threads, cls=s.cls, min_side=s.min_side, reread=s.reread, device=s.device)
+
+    def _run(self, img: np.ndarray, **options):
+        """跑一次 RapidOCR。显卡上出错时（驱动重启、显存不够）换成 CPU，以后都用 CPU。"""
+        try:
+            return self._engine(img, **options)
+        except Exception as e:
+            if not self.gpu:
+                raise
+            log.warning(tr("显卡上识别文字出错，改用 CPU：%s", "Reading text on the GPU failed, using the CPU: %s"), e)
+            self.gpu = False
+            self._params["EngineConfig.onnxruntime.use_dml"] = False
+            self._engine = self._make()
+            return self._engine(img, **options)
 
     def read(self, img: np.ndarray) -> list[Line]:
         """返回识别到的文字行（含位置，坐标相对于 img 左上角）。
         已去掉置信度太低的行。"""
         # RapidOCR 会记住上次调用传的开关，所以每次都写全
-        result = self._engine(img, use_det=True, use_cls=self.cls, use_rec=True, return_word_box=True)
+        result = self._run(img, use_det=True, use_cls=self.cls, use_rec=True, return_word_box=True)
         if not result.txts:
             return []
         words_per_line = result.word_results or [None] * len(result.txts)
@@ -189,7 +236,7 @@ class OCR:
         lines>1：走完整流程，各行按从上到下、从左到右的顺序用空格连起来。
         """
         if lines <= 1:
-            result = self._engine(img, use_det=False, use_cls=False, use_rec=True, return_word_box=False)
+            result = self._run(img, use_det=False, use_cls=False, use_rec=True, return_word_box=False)
             if not result.txts:
                 return "", None
             text, score = str(result.txts[0]).strip(), float(result.scores[0])

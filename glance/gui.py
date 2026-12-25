@@ -1,6 +1,6 @@
-"""图形界面（v0.6）：python -m glance gui，或者双击 gui.bat。
+"""图形界面（v0.6）：python -m glance gui，或者双击 start.bat。
 
-一个主窗口（首页、观察范围、功能）加一个右下角的托盘图标。这里只管界面和设置，不看屏幕：
+一个主窗口（首页、观察范围、高级设置……）加一个右下角的托盘图标。这里只管界面和设置，不看屏幕：
 真正在看的是另一个 Glance 进程（python -m glance --gui-child），由 Engine 启动和停止。
 - 暂停 = 停掉那个进程，所以暂停时什么都不看、不记；
 - 改设置 = 写进 glance-config.json，再把那个进程重开一次；
@@ -23,7 +23,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, i18n, picker, selection, update
+from . import __version__, features, i18n, picker, selection, tags, update
 from .i18n import tr
 from .plugins import DEFAULT_PLUGINS
 from .selection import ALLOW, DENY, Selection
@@ -36,12 +36,14 @@ SETTLE_S = 1.2  # 改完设置等这么久没有再改，才重开
 STOP_S = 15.0  # 停的时候最多等这么久，再不停就强行关掉
 RECENT = 5  # 首页显示几条「最近识别」
 UPDATE_EVERY = 24 * 3600.0  # 自动检查更新的间隔（秒）
-OWN = picker.OWN  # 界面自己的程序名（gui.bat 用的是 pythonw.exe）
-FORWARD = {"lifecycle", "stats", "text", "uia", "focus", "object", "motion", "label", "scene", "model", "rule", "icon"}
+OWN = picker.OWN  # 界面自己的程序名（start.bat 用 pythonw.exe 打开它）
+FORWARD = {"lifecycle", "stats", "text", "uia", "focus", "object", "motion", "label", "scene", "model", "rule", "icon", "features"}
 
 TRAY, QUIT = "tray", "quit"  # 点窗口的 × 时：收到托盘（默认）/ 完全退出。配置里写 "gui": {"on_close": "quit"}
 OFF, STARTING, ON, STOPPING, ERROR = "off", "starting", "on", "stopping", "error"
-FEATURES = {"uia": None, "objects": "builtin:objects", "motion": "builtin:motion", "mcp": "builtin:mcp", "log": "builtin:logfile"}
+FEATURES = {"uia": None, "objects": "builtin:objects", "motion": "builtin:motion", "mcp": "builtin:mcp",
+            "memory": "builtin:memory", "log": "builtin:logfile"}
+PUSH = "push"  # 「状态变化提醒」：builtin:mcp 的 push 选项，不是单独的插件
 
 
 # ---- 看屏幕的那个进程里用的（--gui-child） ----
@@ -81,10 +83,13 @@ def write_config(data: dict, path: Path) -> None:
     """先写到旁边的临时文件再换过去，写到一半断电也不会弄坏原来的。"""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    selection.file_retry(lambda: os.replace(tmp, path))
 
 
 def feature_on(config: dict, name: str) -> bool:
+    if name == PUSH:
+        push = _mcp_options(config).get("push")
+        return push.get("enabled", True) is not False if isinstance(push, dict) else bool(push)
     if name == "uia":
         return bool((config.get("uia") or {}).get("enabled", False))
     return any(p.get("name") == FEATURES[name] and p.get("enabled", True)
@@ -93,6 +98,11 @@ def feature_on(config: dict, name: str) -> bool:
 
 def set_feature(config: dict, name: str, on: bool) -> None:
     """开关一个功能。只动 enabled，别的选项原样保留；配置里还没有这一项就加上。"""
+    if name == PUSH:
+        push = _mcp_options(config).get("push")
+        if on != feature_on(config, PUSH):
+            _set_mcp_option(config, "push", {**push, "enabled": on} if isinstance(push, dict) else on or None)
+        return
     if name == "uia":
         config["uia"] = {**(config.get("uia") or {}), "enabled": on}
         return
@@ -119,19 +129,24 @@ def gui_option(config: dict, name: str):
 
 def look_back(config: dict) -> float:
     """AI 最多能回看几秒。"""
-    for p in config.get("plugins", []):
-        if isinstance(p, dict) and p.get("name") == FEATURES["mcp"]:
-            return (p.get("options") or {}).get("look_back_s", BACK_CHOICES[0])
-    return BACK_CHOICES[0]
+    return _mcp_options(config).get("look_back_s", BACK_CHOICES[0])
 
 
 def set_look_back(config: dict, seconds: float) -> None:
+    _set_mcp_option(config, "look_back_s", seconds)
+
+
+def _mcp_options(config: dict) -> dict:
+    return next((p.get("options") or {} for p in config.get("plugins", []) if isinstance(p, dict) and p.get("name") == FEATURES["mcp"]), {})
+
+
+def _set_mcp_option(config: dict, name: str, value) -> None:
     if not any(isinstance(p, dict) and p.get("name") == FEATURES["mcp"] for p in config.get("plugins", [])):
         set_feature(config, "mcp", True)
-        set_feature(config, "mcp", False)  # 只记下时长，不顺手打开 AI 访问
+        set_feature(config, "mcp", False)  # 只记下选项，不顺手打开 AI 访问
     for p in config["plugins"]:
         if isinstance(p, dict) and p.get("name") == FEATURES["mcp"]:
-            p["options"] = {**(p.get("options") or {}), "look_back_s": seconds}
+            p["options"] = {**(p.get("options") or {}), name: value}
 
 
 def app_lists(config: dict) -> dict[str, list[str]]:
@@ -175,7 +190,8 @@ class Recent:
             return ""
         if kind in ("text", "uia"):
             text = e.get("text") if kind == "text" else e.get("value") or e.get("name")
-            return tr("{a}：{t}", "{a}: {t}", a=app or tr("屏幕", "screen"), t=text) if text else ""
+            where = (app or tr("屏幕", "screen")) + (f" · {e['tag']}" if e.get("tag") else "")
+            return tr("{a}：{t}", "{a}: {t}", a=where, t=text) if text else ""
         if kind == "object":
             return tr("{t}（推测）", "{t} (a guess)", t=e["text"]) if e.get("text") else ""
         if kind == "focus" and (e.get("closed") or "").startswith(OWN):  # 关掉的是界面自己，不用说
@@ -213,6 +229,7 @@ class Engine:
         self.status = OFF
         self.error = ""
         self.stats: dict = {}
+        self.ai: dict | None = None  # 最近一个 features 事件：连着哪些 AI、开着哪些功能
         self.recent = Recent()
         self._proc = None
         self._want = False
@@ -279,7 +296,7 @@ class Engine:
                 return
 
     def _launch(self) -> None:
-        self.stats = {}
+        self.stats, self.ai = {}, None
         self._tail.clear()
         self._set(STARTING)
         try:
@@ -306,7 +323,7 @@ class Engine:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        self.stats = {}
+        self.stats, self.ai = {}, None
 
     def _read(self, proc) -> None:
         for line in proc.stdout:
@@ -323,6 +340,8 @@ class Engine:
                 continue
             if event.get("type") == "stats":
                 self.stats = event
+            elif event.get("type") == "features":
+                self.ai = event
             elif event.get("type") == "lifecycle":
                 if event.get("state") == "start":
                     self._set(ON)
@@ -359,11 +378,11 @@ class Api:
         return "mode" in selection.read_config(self._path)
 
     def state(self) -> dict:
-        """首页和功能页要的全部东西。配置文件写坏了时 status 是 error。"""
+        """首页和高级设置页要的全部东西。配置文件写坏了时 status 是 error。"""
         engine = self._engine
         out = {"lang": i18n.lang, "status": engine.status, "error": engine.error, "recent": list(engine.recent.lines),
                "usage": None, "features": {}, "mode": DENY, "apps": [], "monitor": 0, "full": False, "first": False,
-               "version": __version__, "update": self._updater.state(), "settings": None}
+               "auto": True, "ai": (engine.ai or {}).get("ai") or [], "ai_on": (engine.ai or {}).get("on") or [], "version": __version__, "update": self._updater.state(), "settings": None}
         if engine.stats:
             s = engine.stats
             out["usage"] = {"word": load_word(s), "cpu": s.get("cpu"), "gpu": s.get("gpu"), "mem_mb": _tree_mb() or s.get("mem_mb"), "total_mb": _total_mb()}
@@ -371,7 +390,7 @@ class Api:
             config = selection.read_config(self._path)
             sel = selection.load(self._path) or Selection()
             out.update(mode=sel.mode, apps=sel.apps, monitor=sel.monitor, full=config.get("power") == "full",
-                       features={n: feature_on(config, n) for n in FEATURES}, first="mode" not in config,
+                       features={n: feature_on(config, n) for n in (*FEATURES, PUSH)}, auto=features.allowed(config), first="mode" not in config,
                        settings={**{n: gui_option(config, n) for n in GUI_CHOICES}, "language": config.get("language", "auto"),
                                  "max_fps": config.get("max_fps", FPS_CHOICES[0]), "look_back": look_back(config), "autostart": autostart_on()})
         except (ValueError, OSError) as e:
@@ -391,9 +410,12 @@ class Api:
         return self._edit(lambda c: c.update(power="full" if full else "daily"))
 
     def set_feature(self, name: str, on: bool) -> dict:
-        if name not in FEATURES:
+        if name not in (*FEATURES, PUSH):
             raise ValueError(name)
         return self._edit(lambda c: set_feature(c, name, bool(on)))
+
+    def set_auto(self, on: bool) -> dict:
+        return self._edit(lambda c: c.update(ai_auto=bool(on)))
 
     def set_option(self, name: str, value) -> dict:
         """「设置」页。只有影响看屏幕的几项才重开那个进程。"""
@@ -467,6 +489,65 @@ class Api:
                     self._thumbs[app] = picker.png_base64(picker.thumbnail(img))
             cards.append({"app": app, "name": self._names.get(app) or app, "seen": seen, "sub": picker.card_text(app, apps.get(app, []), False), "img": self._thumbs.get(app, "")})
         return {"cards": cards, "monitors": len(monitors(0)[1])}
+
+
+    # ---- 「标签」页 ----
+
+    def tags(self) -> dict:
+        """哪些软件用哪一套标签，和每一套里有什么。"""
+        from .windows import app_title, list_windows
+
+        config = selection.read_config(self._path)
+        rows = [{"app": r["app"], "title": r.get("title") or "", "set": r["set"]} for r in config.get("tag_apps") or []]
+        own, builtin = config.get("tag_sets") or {}, tags.builtin_sets()
+        sets = [{"key": k, "title": s.get("title") or k, "builtin": k in builtin, "changed": k in builtin and k in own,
+                 "moving": bool(s.get("moving")), "labels": s.get("labels") or []} for k, s in tags.all_sets(config).items()]
+        for app, wins in picker.open_apps(list_windows()).items():
+            self._names.setdefault(app, app_title(wins[0]))
+        names = {**{r["app"]: r["app"] for r in rows}, **self._names}
+        return {"rows": rows, "sets": sets, "apps": sorted(({"app": a, "name": n} for a, n in names.items()), key=lambda a: a["name"].lower())}
+
+    def _edit_tags(self, change) -> dict:
+        def checked(config):
+            change(config)
+            tags.Tagger.from_config(config)  # 写错了在这里就抛出来，不会存进配置
+
+        self._edit(checked)
+        return self.tags()
+
+    def add_tag_app(self, app: str, title: str, name: str) -> dict:
+        """同一个软件、同样的标题只留一条：再加一次就是换一套。"""
+        app, title = app.strip().lower(), title.strip()
+
+        def change(config):
+            rows = [r for r in config.get("tag_apps") or [] if (r["app"], (r.get("title") or "").lower()) != (app, title.lower())]
+            config["tag_apps"] = [*rows, {"app": app, **({"title": title} if title else {}), "set": name}]
+
+        return self._edit_tags(change)
+
+    def drop_tag_app(self, index: int) -> dict:
+        return self._edit_tags(lambda c: c["tag_apps"].pop(int(index)))
+
+    def save_tag_set(self, key: str, title: str, moving: bool, labels: list) -> dict:
+        """改一套标签；key 是空的就新建一套。"""
+        def change(config):
+            sets = config.setdefault("tag_sets", {})
+            k = key or next(f"set{i}" for i in range(1, 1000) if f"set{i}" not in sets)
+            new = {"labels": [{"name": str(r["name"]).strip(), "where": r["where"]} for r in labels]}
+            if k not in tags.builtin_sets():
+                new.update(title=title.strip() or k, moving=bool(moving))
+            sets[k] = new
+
+        return self._edit_tags(change)
+
+    def drop_tag_set(self, key: str) -> dict:
+        """删掉自己加的一套（用它的软件也不再标）；自带的则恢复成默认。"""
+        def change(config):
+            config.get("tag_sets", {}).pop(key, None)
+            if key not in tags.builtin_sets():
+                config["tag_apps"] = [r for r in config.get("tag_apps") or [] if r["set"] != key]
+
+        return self._edit_tags(change)
 
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"  # 当前用户登录时启动的程序
@@ -612,8 +693,17 @@ def status_line(status: str, full: bool) -> str:
     return tr("正在观察 · 满载档", "Watching · full power") if full else tr("正在观察 · 日常档", "Watching · everyday")
 
 
+def to_front(hwnd: int, user32=None) -> None:
+    """把窗口放到最前面。Windows 常常不许后台程序抢焦点，所以先置顶一下再取消：抢不到焦点，至少也不会被挡住。"""
+    user32 = user32 or ctypes.windll.user32
+    handle = ctypes.c_void_p(hwnd)
+    for after in (-1, -2):  # HWND_TOPMOST、HWND_NOTOPMOST
+        user32.SetWindowPos(handle, ctypes.c_void_p(after), 0, 0, 0, 0, 0x13)  # 不改大小、不移动、不激活
+    user32.SetForegroundWindow(handle)
+
+
 class _OnlyOne:
-    """只开一个界面：再双击一次 gui.bat，就把已经开着的窗口叫出来。"""
+    """只开一个界面：再双击一次 start.bat，就把已经开着的窗口叫出来。"""
 
     def __init__(self):
         self._k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -625,6 +715,7 @@ class _OnlyOne:
         self.first = ctypes.get_last_error() != 183  # 183 = 已经有了
 
     def call_other(self) -> None:
+        ctypes.windll.user32.AllowSetForegroundWindow(ctypes.c_uint32(-1))  # 刚双击的是这个进程，把「可以到最前面」让给已经开着的那个
         self._k.SetEvent(self._event)
 
     def on_call(self, show) -> None:
@@ -652,7 +743,12 @@ def run(hidden: bool = False) -> None:
 
     def show():
         window.show()
-        window.restore()
+        if window.native is None:  # 窗口还没建好
+            return
+        hwnd = window.native.Handle.ToInt64()
+        if ctypes.windll.user32.IsIconic(ctypes.c_void_p(hwnd)):  # 只在最小化时还原，不然最大化的窗口会变小
+            window.restore()
+        to_front(hwnd)
 
     def closing():
         # 点 × 默认只是收起来；设成完全退出、从托盘退出、或者 Windows 正在关机时才真的关
@@ -696,6 +792,7 @@ def run(hidden: bool = False) -> None:
         pystray.Menu.SEPARATOR,
         Item(lambda i: tr("暂停", "Pause") if running() else tr("开始", "Start watching"), lambda: api.toggle()),
         Item(lambda i: tr("满载档", "Full power"), lambda: api.set_full(not full()), checked=lambda i: full()),
+        Item(lambda i: tr("AI 自动", "AI Auto"), lambda: api.set_auto(not api.state()["auto"]), checked=lambda i: api.state()["auto"]),
         Item(lambda i: tr("打开主窗口", "Open window"), lambda: show(), default=True),
         Item(lambda i: tr("退出 Glance", "Quit Glance"), lambda: leave()),
     ))
@@ -724,8 +821,8 @@ def run(hidden: bool = False) -> None:
         engine.on_change = lambda: None
         engine.close()
         tray.stop()
-    if state["again"]:  # 等这边退干净，再用 gui.bat 打开新版本：需要的库变了，它会先装好
-        subprocess.Popen(["cmd", "/c", "timeout", "/t", "2", "&", str(update.ROOT / "gui.bat")], cwd=update.ROOT, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    if state["again"]:  # 等这边退干净，再用 start.bat 打开新版本：需要的库变了，它会先装好
+        subprocess.Popen(["cmd", "/c", "timeout", "/t", "2", "&", str(update.ROOT / "start.bat")], cwd=update.ROOT, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
 
 def _config() -> dict:

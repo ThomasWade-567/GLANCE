@@ -137,7 +137,7 @@ def test_save_keeps_other_settings():
         path = Path(d) / "glance-config.json"
         path.write_text('{"mode": "deny", "apps": [], "focus_title": false}', encoding="utf-8")
         save(Selection(ALLOW, ["game.exe"]), path)
-        assert read_config(path) == {"mode": "allow", "apps": ["game.exe"], "focus_title": False, "monitor": 0}
+        assert read_config(path) == {"mode": "allow", "apps": ["game.exe"], "other_apps": [], "focus_title": False, "monitor": 0}
 
 
 if __name__ == "__main__":

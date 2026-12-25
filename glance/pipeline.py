@@ -7,7 +7,8 @@
   截屏快慢自适应：画面在变时最高 60 帧，静止 1 秒后慢慢降回每秒 2 帧（见 RateControl）。
 - 最新帧槽只放最新的一帧：分析线程来不及看，旧帧就被新帧盖掉（计数），截屏从不等。
 - 分析线程做变化检测，把停稳的区域（拷贝一份）放进识别队列。
-- 识别队列有上限，满了丢最旧的区域（计数）。识别线程做 OCR、发 text 事件。
+- 识别队列里，同一个地方有了新画面就换掉还没认的旧画面（计数）；前台窗口的先认；有上限，
+  满了先丢背景里一直在变的地方（计数）。识别线程做 OCR、发 text 事件。
 - 窗口列表不再每帧都查：每 200 毫秒刷新一次，前台窗口换了也立刻刷新。
   但有屏蔽的软件时，每帧都重新查一下各窗口的位置（很快），拖动窗口时屏蔽的内容也不会露出来。
   屏蔽的窗口只涂露出来的部分：被不透明窗口挡住的地方屏幕上本来就看不到。
@@ -27,26 +28,32 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import cv2
 import numpy as np
 
-from . import selection, uia as uia_mod
+from . import figures, selection, tags as tags_mod, uia as uia_mod
+from .backends import Frame
 from .change import ChangeTracker
 from .scroll import ScrollFilter
 from .confirm import NEED as CONFIRM_NEED, Confirmer
 from .events import FocusEvent, FrameChangeEvent, IconEvent, RuleEvent, StatsEvent, TextEvent, UiaEvent, WindowEvent, region_of
 from .layout import merge_lines
+from .mask import mask_lines, mask_nodes
 from .i18n import tr
 
 # 自己打印的行长这样：[12:34:56] 文字。如果 Glance 的窗口也在屏幕上，
 # 会把自己的输出又识别一遍，这里把它们过滤掉，避免越刷越多。
 OWN_OUTPUT = re.compile(r"^\[?\d{1,2}[:：]\d{2}[:：]\d{2}\]?")
 
-MIN_CHARS = 2  # 少于 2 个字母/汉字的碎片（如「00」「:47」）不报告
+MIN_CHARS = 2  # 少于 2 个字母/汉字的碎片（如「00」「:47」）不报告，价格、计算结果这类数字除外（见 figures.py）
 MIN_REGION = 16  # 宽或高小于这么多像素的区域（比如鼠标光标闪动）不做 OCR
 WINDOW_REFRESH = 0.2  # 窗口列表每隔这么多秒刷新一次
 TITLE_SETTLE = 1.0  # 同一个窗口的标题变了，新标题要保持这么多秒才报（有的程序标题一直在变）
+COVER_AFTER = 0.5  # 窗口刚出现、刚还原或刚变大小时有动画，是半透明的：过这么多秒才算挡得住下面屏蔽的窗口
 FOCUS_WAIT = 1.0  # 新的前台窗口最多等这么多秒出现在窗口列表里（之后不再找，也不发 focus）
 OCR_QUEUE_SIZE = 64  # 识别队列最多放这么多区域，满了丢最旧的
+FRONT_RUN = 3  # 前台窗口的区域先认；连着认了这么多个，就轮一个背景里的
+RECENT = 512  # 队列满了要丢时，看最近来过的这么多个区域，决定丢哪个
 OCR_CACHE_SIZE = 64  # 记住最近这么多个区域的识别结果：一模一样的区域再出现时不重新识别
 POLL = 0.1  # 线程等新数据时，最多等这么多秒就看一眼是否该退出
 SETTLE_POLL = 0.02  # 有区域等着停稳时，没有新帧也每隔这么多秒检查一次
@@ -62,6 +69,15 @@ def _fingerprint(pixels: np.ndarray) -> bytes:
     h.update(repr(pixels.shape).encode())
     h.update(np.ascontiguousarray(pixels).data)
     return h.digest()
+
+
+def _has_words(line: str) -> bool:
+    return sum(ch.isalpha() for ch in line) >= MIN_CHARS
+
+
+def _ltrb(bbox) -> tuple[int, int, int, int]:
+    x, y, w, h = bbox
+    return x, y, x + w, y + h
 
 
 def find_screen(screens, x: int, y: int):
@@ -138,10 +154,12 @@ class DropOldestQueue:
         self._items: collections.deque = collections.deque()
         self._maxlen = maxlen
         self._cond = threading.Condition()
+        self.added = 0  # 一共放进来多少个
         self.dropped = 0
 
     def put(self, item) -> None:
         with self._cond:
+            self.added += 1
             if len(self._items) >= self._maxlen:
                 self._items.popleft()
                 self.dropped += 1
@@ -153,6 +171,103 @@ class DropOldestQueue:
             if not self._items:
                 self._cond.wait(timeout)
             return self._items.popleft() if self._items else None
+
+    def __len__(self) -> int:
+        with self._cond:
+            return len(self._items)
+
+
+def _area(box) -> int:
+    return max(box[2] - box[0], 0) * max(box[3] - box[1], 0)
+
+
+class OcrQueue:
+    """等 OCR 的区域。放的人从不等。
+
+    同一个地方有了新画面，就换掉还没认的旧画面，新的接着用旧的位置排队（不然一直在变的地方永远排不到）：
+    - 旧的整块在新的里面：直接换掉；
+    - 重叠的部分占了较小那块的一半以上：从最新一帧里把两块一起重新裁成一块，旧的那块多出来的地方不会漏。
+      只在那一片都停稳了时这么做，不然会读到动画中间的样子。
+
+    前台窗口的先认，但每认 FRONT_RUN 个就轮一个背景里的，背景里的字不会永远轮不到。
+    满了先丢背景里最近来得最勤的地方（动态壁纸，很快还会再来），只出现一次的字留着（计数）。
+    front(区域)：它现在在不在前台窗口里。
+    """
+
+    def __init__(self, maxlen: int, front: Callable[["Region"], bool] = lambda region: False):
+        self._items: list[Region] = []
+        self._maxlen = maxlen
+        self._front = front
+        self._run = 0  # 背景里有东西等着时，已经连着认了几个前台的
+        self._recent: collections.deque = collections.deque(maxlen=RECENT)  # 最近来过的区域的范围
+        self._cond = threading.Condition()
+        self.added = 0  # 一共放进来多少个
+        self.replaced = 0  # 被同一个地方的新画面换掉的
+        self.dropped = 0  # 队列满了丢掉的
+
+    def put(self, new: "Region", frame: np.ndarray | None = None, settled: Callable[[tuple], bool] | None = None) -> None:
+        """frame：new 所在的那一帧；settled(范围)：那一片现在停稳了没有。不给就只换整块在里面的。"""
+        with self._cond:
+            self.added += 1
+            self._recent.append(new.box)
+            at = None  # 换掉的里面最靠前的那个排在哪
+            keep = []
+            for old in self._items:
+                merged = self._merge(old, new, frame, settled)
+                if merged is None:
+                    keep.append(old)
+                    continue
+                new = merged
+                self.replaced += 1
+                at = len(keep) if at is None else at
+            keep.insert(len(keep) if at is None else at, new)
+            if len(keep) > self._maxlen:
+                self._drop_one(keep)
+                self.dropped += 1
+            self._items = keep
+            self._cond.notify()
+
+    def _drop_one(self, items: list) -> None:
+        if len(items) == 1:
+            return items.clear()
+        able = [i for i in items if not i.whole]
+        able = [i for i in able if not self._front(i)] or able
+        boxes = np.array([i.box for i in able])[:, None]
+        recent = np.array(self._recent)[None]
+        shared = (np.minimum(boxes[..., 2:], recent[..., 2:]) - np.maximum(boxes[..., :2], recent[..., :2])).clip(0).prod(axis=2)
+        again = shared.sum(axis=1) / (boxes[..., 2:] - boxes[..., :2]).prod(axis=2)[:, 0]  # 平均每个像素最近来过几次
+        items.remove(able[int(again.argmax())])  # 一样多时丢最旧的
+
+    @staticmethod
+    def _merge(old: "Region", new: "Region", frame, settled) -> "Region | None":
+        """换掉 old 之后的 new；不是同一个地方返回 None。"""
+        if old.whole or new.whole or old.frame > new.frame:
+            return None
+        a, b = old.box, new.box
+        shared = _area((max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])))
+        since = min(old.since, new.since)
+        if shared == _area(a):
+            return dataclasses.replace(new, since=since)
+        if frame is None or not new.still or shared * 2 < min(_area(a), _area(b)):
+            return None
+        l, t, r, b = min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
+        if not settled((l, t, r, b)):
+            return None
+        return dataclasses.replace(new, pixels=frame[t:b, l:r].copy(), left=l, top=t, since=since)
+
+    def get(self, timeout: float) -> "Region | None":
+        with self._cond:
+            if not self._items:
+                self._cond.wait(timeout)
+            if not self._items:
+                return None
+            front = [self._front(i) for i in self._items]
+            if all(front) or not any(front):
+                self._run = 0
+                return self._items.pop(0)
+            want = self._run < FRONT_RUN
+            self._run = self._run + 1 if want else 0
+            return self._items.pop(front.index(want))
 
     def __len__(self) -> int:
         with self._cond:
@@ -190,7 +305,7 @@ class Captured:
     wall: float = 0.0  # 截到这一帧的 Unix 时间（秒）。由这一帧产生的事件，ts 都用它
 
 
-@dataclass
+@dataclass(eq=False)
 class Region:
     """分析线程放进识别队列的一块区域。pixels 是拷贝，和帧本身无关。"""
 
@@ -201,6 +316,19 @@ class Region:
     windows: list
     keeps: Callable[[str], bool] | None
     wall: float = 0.0  # 这块区域所在那一帧截到的 Unix 时间（秒）
+    still: bool = False  # 停稳了才来的：像素已经连着几帧没变，读到的字直接算确认过
+    again: np.ndarray | None = None  # 没停稳的：过一小会儿同一个地方的样子，用来再读一遍（见 confirm.py）
+    whole: bool = False  # 主动读的整个窗口（动态画面，见 tags.py），不是变化检测给的
+    since: float | None = None  # 这个地方从什么时候起有还没读的新画面（Unix 秒）；换掉旧画面时沿用旧的，不写 = wall
+
+    def __post_init__(self) -> None:
+        if self.since is None:
+            self.since = self.wall
+
+    @property
+    def box(self) -> tuple[int, int, int, int]:
+        h, w = self.pixels.shape[:2]
+        return self.left, self.top, self.left + w, self.top + h
 
 
 def wall_time(mono: float) -> float:
@@ -248,13 +376,15 @@ class Pipeline:
     ocr_confirm: 一行字连续几轮识别都看到才发 text 事件（见 confirm.py），默认 2；1 = 读到就发
     overlay_grabbers: 黑名单模式下，屏蔽软件的透明浮层盖住前台窗口时，用来截前台窗口自己的 WindowGrabber，
                  依次尝试；没有就照常把浮层的范围涂黑
+    tagger:      内容标签（tags.Tagger）；None = 不标
     """
 
     def __init__(self, sel: selection.Selection, sources: list, monitor: dict, screens: list,
                  make_ocr: Callable[[], Any], emit: Callable, *, rate: RateControl | None = None,
                  focus_title: bool = True, ocr_workers: int = 1, win: WinApi | None = None,
                  tracker: ChangeTracker | None = None, icons=None, frame_changes: bool = False, rules=None,
-                 full_ocr: bool = True, uia=None, ocr_confirm: int = CONFIRM_NEED, overlay_grabbers: list | None = None):
+                 full_ocr: bool = True, uia=None, ocr_confirm: int = CONFIRM_NEED, overlay_grabbers: list | None = None,
+                 tagger: tags_mod.Tagger | None = None):
         if not sources:
             raise RuntimeError(tr("没有可用的截屏方式", "No capture method available"))
         self.sel = sel
@@ -262,6 +392,9 @@ class Pipeline:
         self.source = sources[0]  # 实际在用的截屏方式，启动后确定
         self.overlay_grabbers = list(overlay_grabbers or [])
         self._grabber = None  # 正在用的那个；没有浮层时是 None
+        self._sizes: dict[int, tuple[tuple[int, int], float]] | None = None  # 窗口编号 -> (大小, 从什么时候起是这个大小)
+        self._settled_at = -1e9  # 到这个时刻，现在的窗口就都不在动画里了
+        self._raw: np.ndarray | None = None  # 还没涂黑的最新一帧，只在有窗口处于动画中时留着，只有截屏线程用
         self.failed: list[str] = []  # 启动失败的截屏方式和原因
         self.monitor = monitor
         self.screens = screens
@@ -271,20 +404,27 @@ class Pipeline:
         self.win = win or WinApi.real()
         self.tracker = tracker or ChangeTracker()
         self.slot = LatestSlot()
-        self.regions = DropOldestQueue(OCR_QUEUE_SIZE)
+        self.regions = OcrQueue(OCR_QUEUE_SIZE, self._in_front)
         self.capture_time = Timer()
         self.detect_time = Timer()
         self.ocr_time = Timer()
         self.full_ocr = full_ocr
+        self.tagger = tagger
+        self.playing = tags_mod.Playing()
+        self._window_reads: dict[int, float] = {}  # 窗口编号 -> 上次主动读它的时刻
+        self._window_busy = False  # 主动读的那块还没识别完：先不放下一块，免得越积越多
         self._ocrs = [make_ocr() for _ in range(max(1, ocr_workers))] if full_ocr else []
         # 最近识别过的区域：像素的指纹 -> 识别结果。像素一模一样（比如来回切换窗口、鼠标移开又移回）就不再识别
         self._ocr_cache: collections.OrderedDict[bytes, list] = collections.OrderedDict()
         self._ocr_cache_lock = threading.Lock()
         self.ocr_reused = 0
         self.scrolled = ScrollFilter()  # 网页滚动时，只是换了位置的字不再报
+        self.figures = figures.Hold()  # 数字停住了才报
         self.confirmer = Confirmer(ocr_confirm)  # 两次确认：只闪过一轮的字不报
         self._reused_mark = 0
+        self._regions_mark = (0, 0)
         self.frame_changes = frame_changes
+        self._fg = 0  # 现在的前台窗口（编号）
         self._latest: Captured | None = None  # 最新一帧（给插件的 ctx.grab 用）
         self.icons = icons
         self.icon_regions = DropOldestQueue(OCR_QUEUE_SIZE) if icons else None
@@ -297,6 +437,7 @@ class Pipeline:
         self.rule_time = Timer()
         self._rule_mark = (0, 0.0)
         self.uia = uia
+        self.uia_on = uia is not None  # 「AI 自动」可以中途开关（见 features.py）；关着时 UIA 线程空等
         self.uia_time = Timer()
         self.uia_limits = 0  # UIA 读的时候碰到上限的次数
         self._uia_mark = ((0, 0.0), 0)
@@ -376,6 +517,8 @@ class Pipeline:
         self._rule_mark = rul
         reused, reused0 = self.ocr_reused, self._reused_mark
         self._reused_mark = reused
+        (added, replaced), (added0, replaced0) = (self.regions.added, self.regions.replaced), self._regions_mark
+        self._regions_mark = (added, replaced)
         (uia_t, uia_lim), (uia_t0, uia_lim0) = (self.uia_time.snapshot(), self.uia_limits), self._uia_mark
         self._uia_mark = (uia_t, uia_lim)
         t0, cpu0, frames0, df0, dr0, cap0, det0, ocr0, icn0, to0 = self._stats_mark
@@ -396,8 +539,10 @@ class Pipeline:
             icon_timeouts=self.icons.timeouts - to0 if self.icons else None,
             rule_ms=avg_ms(rul, rul0) if self.rules else None,
             ocr_reused=reused - reused0 if self.full_ocr else None,
-            uia_ms=avg_ms(uia_t, uia_t0) if self.uia else None,
-            uia_limits=uia_lim - uia_lim0 if self.uia else None,
+            ocr_regions=added - added0 if self.full_ocr else None,
+            replaced_regions=replaced - replaced0 if self.full_ocr else None,
+            uia_ms=avg_ms(uia_t, uia_t0) if self.uia_on else None,
+            uia_limits=uia_lim - uia_lim0 if self.uia_on else None,
         )
 
     # ---- 截屏线程 ----
@@ -435,7 +580,7 @@ class Pipeline:
             while not self._stop.is_set():
                 start = time.monotonic()
 
-                fg = win.foreground_hwnd()
+                fg = self._fg = win.foreground_hwnd()
                 fresh = fg != last_focus or start - listed_at >= WINDOW_REFRESH
                 if fresh:
                     windows = win.list_windows()
@@ -497,6 +642,8 @@ class Pipeline:
                     # 黑名单：截整个屏幕，屏蔽的窗口立刻涂黑，然后才放进帧槽
                     frame = src.latest()
                     wait = self.rate.poll_interval() if src.signals_change else self.rate.interval(start)
+                    if frame is None and self._raw is not None and start >= self._settled_at:
+                        frame = Frame(self._raw, start)  # 动画结束后画面没再变：用原图重新涂，把多涂的地方露出来
                     if frame is None:  # 画面没变
                         self._sleep_until(start + wait)
                         continue
@@ -525,15 +672,37 @@ class Pipeline:
 
         返回这一帧画面里有的窗口：看穿了的浮层不算，免得把游戏里的东西记到聊天软件头上。
         """
-        selection.black_out(pixels, windows, self.sel, self.monitor)
+        moving = self._settling(windows, time.monotonic()) if self.sel.apps else set()
+        self._raw = pixels.copy() if moving else None
+
+        def black_out(shown):
+            # 动画里的窗口当成半透明的：挡不住下面的东西
+            selection.black_out(pixels, [dataclasses.replace(w, layered=True) if w.hwnd in moving else w for w in shown],
+                                self.sel, self.monitor)
+
+        black_out(windows)
         target, overlays = selection.see_through_overlays(windows, self.sel, fg)
         img = self._grab_under(target)
         if img is None:  # 没有浮层，或者截不到：就用涂黑的
             return windows
         selection.paste_window(pixels, target, img, self.monitor)
         seen = [w for w in windows if not any(w is o for o in overlays)]
-        selection.black_out(pixels, seen, self.sel, self.monitor)  # 别的屏蔽窗口（如置顶的小窗）重新涂黑
+        black_out(seen)  # 别的屏蔽窗口（如置顶的小窗）重新涂黑
         return seen
+
+    def _settling(self, windows: list, now: float) -> set[int]:
+        """还在打开、还原、变大小的动画里的窗口（编号）。Glance 启动时就在的窗口不算。"""
+        old, self._sizes = self._sizes, {}
+        for w in windows:
+            if w.minimized:  # 不记：还原时重新算
+                continue
+            size = (w.rect[2] - w.rect[0], w.rect[3] - w.rect[1])
+            since = -1e9 if old is None else now
+            if old and w.hwnd in old and old[w.hwnd][0] == size:
+                since = old[w.hwnd][1]
+            self._sizes[w.hwnd] = (size, since)
+        self._settled_at = max((t for _, t in self._sizes.values()), default=-1e9) + COVER_AFTER
+        return {h for h, (_, t) in self._sizes.items() if now < t + COVER_AFTER}
 
     def _grab_under(self, target) -> np.ndarray | None:
         """浮层下面那个窗口自己的画面。target 是 None（没有浮层）时关掉截屏会话。"""
@@ -586,34 +755,82 @@ class Pipeline:
 
     def _analyze_loop(self) -> None:
         last: Captured | None = None  # 最近一帧：没有新帧时，停稳的区域从这里裁
+        waiting: list[tuple[float, Region]] = []  # 没停稳的区域：等到这个时刻，再裁一次同一个地方，一起去识别
         while not self._stop.is_set():
-            item: Captured | None = self.slot.take(SETTLE_POLL if self.tracker.pending else POLL)
+            item: Captured | None = self.slot.take(SETTLE_POLL if self.tracker.pending or waiting else POLL)
             t0 = time.monotonic()
+            now_px = (item or last).pixels if item or last else None
+            while waiting and t0 >= waiting[0][0]:
+                region = waiting.pop(0)[1]
+                h, w = region.pixels.shape[:2]
+                region.again = now_px[region.top:region.top + h, region.left:region.left + w].copy()
+                self.regions.put(region)
             if item is not None:
                 boxes = self.tracker.update(item.pixels, item.ts, item.dirty)
                 last = item
                 if self.tracker.changed:
                     self.rate.note_change(t0)
                 self.detect_time.add(time.monotonic() - t0)
-            elif last is not None and self.tracker.pending:
+            elif last is not None and (self.tracker.pending or self.tagger):
                 boxes = self.tracker.poll(t0)  # 画面没变：看看等着的区域停稳了没有
             else:
                 continue
+            read = self._read_moving(last, t0) if self.tagger and self.full_ocr else []
             for left, top, right, bottom in boxes:
                 if right - left < MIN_REGION or bottom - top < MIN_REGION:
                     continue
                 crop = last.pixels[top:bottom, left:right].copy()
-                region = Region(last.frame, crop, left, top, last.windows, last.keeps, last.wall)
-                if self.uia:
+                region = Region(last.frame, crop, left, top, last.windows, last.keeps, last.wall,
+                                still=(left, top, right, bottom) not in self.tracker.moving)
+                if self.uia_on:
                     ox, oy = self.monitor["left"], self.monitor["top"]
                     with self._uia_lock:
                         self._uia_boxes.append((left + ox, top + oy, right + ox, bottom + oy))
-                if self.full_ocr and not self._uia_covers(last, left, top, right, bottom):
-                    self.regions.put(region)
+                cx, cy = (left + right) // 2, (top + bottom) // 2
+                if self.full_ocr and not self._uia_covers(last, left, top, right, bottom) \
+                        and not any(l <= cx < r and t <= cy < b for l, t, r, b in read):
+                    if region.still or self.confirmer.need < 2:
+                        self.regions.put(region, last.pixels, lambda box: self.tracker.settled(box, max(t0, last.ts)))
+                    else:
+                        waiting.append((t0 + self.confirmer.gap, region))
                 if self.frame_changes:
                     self._emit_frame_change(last, left, top, right, bottom)
                 if self.icon_regions is not None:  # 图标和 OCR 用同一批区域（各自只读，不改像素）
                     self.icon_regions.put(region)
+
+    def _read_moving(self, item: Captured, now: float) -> list:
+        """画面在动、又选了「动态」标签的窗口：每隔 READ_S 秒主动读一次。返回这些窗口在截图里的范围。"""
+        from .windows import window_at
+
+        out = []
+        ox, oy = self.monitor["left"], self.monitor["top"]
+        fh, fw = item.pixels.shape[:2]
+        for w in item.windows:
+            spec = None if w.minimized or (item.keeps and not item.keeps(w.app)) or not self.sel.keeps(w.app) else self.tagger.find(w.app, w.title)
+            if spec is None or not (spec.moving or spec.playing):
+                continue
+            l, t, r, b = max(w.rect[0] - ox, 0), max(w.rect[1] - oy, 0), min(w.rect[2] - ox, fw), min(w.rect[3] - oy, fh)
+            if r - l < MIN_REGION or b - t < MIN_REGION:
+                continue
+            top = window_at(item.windows, (l + r) // 2 + ox, (t + b) // 2 + oy, item.keeps)
+            if top is None or top.hwnd != w.hwnd:  # 被别的窗口挡住了
+                continue
+            if not self.playing.update(w.hwnd, self.tracker.moving_share((l, t, r, b), now), now) or not spec.moving:
+                continue
+            out.append((l, t, r, b))
+            if not self._window_busy and now - self._window_reads.get(w.hwnd, -1e9) >= tags_mod.READ_S:
+                self._window_reads[w.hwnd] = now
+                self._window_busy = True
+                self.regions.put(Region(item.frame, item.pixels[t:b, l:r].copy(), l, t, item.windows, item.keeps, item.wall, whole=True))
+        return out
+
+    def _in_front(self, reg: Region) -> bool:
+        """区域中心在不在现在的前台窗口里。"""
+        from .windows import window_at
+
+        l, t, r, b = reg.box
+        w = window_at(reg.windows, (l + r) // 2 + self.monitor["left"], (t + b) // 2 + self.monitor["top"], reg.keeps)
+        return w is not None and w.hwnd == self._fg
 
     def _uia_covers(self, item: Captured, left: int, top: int, right: int, bottom: int) -> bool:
         """replace_ocr：区域中心所在的窗口 UIA 已经读得到字，就不用 OCR 了。"""
@@ -638,7 +855,22 @@ class Pipeline:
             app=self.win.app_at(item.windows, cx, cy, item.keeps),
         ))
 
-    # ---- 给插件取画面（ctx.grab） ----
+    # ---- 给插件取画面（ctx.grab、ctx.windows） ----
+
+    def windows(self) -> list[dict]:
+        """最新一帧里的窗口，从最上层到最下层，最小化的也在。被屏蔽的软件 seen=False，不给程序名和标题；
+        白名单模式下没勾选的窗口不在画面里，也就不列。"""
+        item = self._latest
+        if item is None:
+            return []
+        out = []
+        for w in item.windows:
+            seen = self.sel.keeps(w.app)
+            if w.click_through or (item.keeps and not seen):
+                continue
+            out.append({"id": w.hwnd, "app": w.app if seen else "", "title": w.title if seen else "", "rect": tuple(w.rect),
+                        "minimized": w.minimized, "layered": w.layered, "seen": seen})
+        return out
 
     def grab(self, bbox=None, screen: int | None = None, window_at=None) -> np.ndarray | None:
         """从最新一帧（已经涂黑）里裁一块，返回拷贝。坐标都是虚拟桌面坐标。
@@ -688,12 +920,26 @@ class Pipeline:
             # 有等着确认的行时轮询快一点：静止的字靠下一轮对比像素来确认
             reg: Region | None = self.regions.get(min(POLL, confirmer.gap) if confirmer.pending else POLL)
             ready = [] if reg is None else self._read_region(ocr, reg)
+            if reg is not None and reg.again is not None and confirmer.pending:  # 读到了字才值得再读一遍
+                ready += self._read_region(ocr, dataclasses.replace(reg, pixels=reg.again))
+            if reg is None or reg.whole:  # 队列空了也算：那一块可能因为队列满被丢掉了
+                self._window_busy = False
             latest = self._latest
             ready += confirmer.check(None if latest is None else latest.pixels, time.monotonic())
             if self._stop.is_set():  # 已经在停止了：不再发事件
                 return
-            for event in self.scrolled.fresh(ready, time.monotonic()):
-                self.emit(event)
+            now = time.monotonic()
+            for event in self.scrolled.fresh(ready, now):
+                if _has_words(event.text):
+                    self._emit_text(event)
+                else:
+                    self.figures.add(event, now)
+            for event in self.figures.due(now):
+                self._emit_text(event)
+
+    def _emit_text(self, event: TextEvent) -> None:
+        event.delay = round(max(event.delay + time.time() - event.ts, 0.0), 2)
+        self.emit(event)
 
     def _read_region(self, ocr, reg: Region) -> list:
         """识别一块区域，交给两次确认，返回这一轮确认了的 text 事件。"""
@@ -702,14 +948,15 @@ class Pipeline:
         lines = self._cached_lines(key)
         if lines is None:
             t0 = time.monotonic()
-            lines = merge_lines(ocr.read(reg.pixels))
+            lines = self._read_small(ocr, reg.pixels) if reg.whole else ocr.read(reg.pixels)
+            lines = mask_lines(merge_lines(mask_lines(lines)))  # 拼段落前后各遮一次：表格会拼乱，折行的密钥要拼好才认得出
             self.ocr_time.add(time.monotonic() - t0)
             self._remember_lines(key, lines)
         rh, rw = reg.pixels.shape[:2]
         found = []
         for item in lines:
             line = item.text
-            if OWN_OUTPUT.match(line) or sum(ch.isalpha() for ch in line) < MIN_CHARS:
+            if OWN_OUTPUT.match(line):
                 continue
             # 换成真实屏幕坐标（主屏幕左上角是 (0,0)，副屏在左边/上边时可能是负数）
             x = reg.left + item.left + monitor["left"]
@@ -718,10 +965,13 @@ class Pipeline:
             cx, cy = x + w // 2, y + h // 2  # 这行字的中心点
             # 九宫格位置按这行字所在的那块屏幕算
             n, scr = find_screen(screens, cx, cy)
+            app = self.win.app_at(reg.windows, cx, cy, reg.keeps)
+            if not _has_words(line) and not figures.worth(line, item.score, app):
+                continue
             event = TextEvent(
                 frame=reg.frame, ts=reg.wall, text=line, screen=n, bbox=[x, y, w, h],
                 region=region_of(cx - scr["left"], cy - scr["top"], scr["width"], scr["height"]),
-                app=self.win.app_at(reg.windows, cx, cy, reg.keeps), confidence=item.score,
+                app=app, confidence=item.score, delay=reg.wall - reg.since,
             )
             # 两次确认用：这行字在截图里的位置（不加屏幕偏移）和当时的像素
             l, t = max(item.left, 0), max(item.top, 0)
@@ -729,7 +979,45 @@ class Pipeline:
             found.append((line, (reg.left + l, reg.top + t, reg.left + r, reg.top + b),
                           reg.pixels[t:b, l:r].copy(), event))
         rect = (reg.left, reg.top, reg.left + rw, reg.top + rh)
-        return self.confirmer.read(rect, found, time.monotonic())
+        slid = self._tag([f[3] for f in found], reg) if self.tagger else None
+        return self.confirmer.read(rect, found, time.monotonic(), slid, rounds=2 if reg.still else 1)
+
+    @staticmethod
+    def _read_small(ocr, pixels: np.ndarray) -> list:
+        """先缩小再识别，位置换回原来的大小。"""
+        k = pixels.shape[1] / tags_mod.READ_W
+        if k <= 1:
+            return ocr.read(pixels)
+        small = cv2.resize(pixels, (tags_mod.READ_W, round(pixels.shape[0] / k)), interpolation=cv2.INTER_AREA)
+        return [dataclasses.replace(i, left=round(i.left * k), top=round(i.top * k), right=round(i.right * k), bottom=round(i.bottom * k))
+                for i in ocr.read(small)]
+
+    def _tag(self, events: list, reg: Region):
+        """给这一轮的字标上内容标签。返回确认时用的 slid（见 Confirmer.read）；这块地方没有「横着飘」的标签时是 None。"""
+        from .windows import window_at
+
+        now, groups, sliding = time.monotonic(), {}, {}
+        for e in events:
+            x, y, w, h = e.bbox
+            win = window_at(reg.windows, x + w // 2, y + h // 2, reg.keeps)
+            spec = self.tagger.find(win.app, win.title) if win is not None else None
+            if spec is not None:
+                groups.setdefault(win.hwnd, (win, spec, []))[2].append(e)
+        for win, spec, mine in groups.values():
+            playing = self.playing.now(win.hwnd, now)
+            items = [tags_mod.Item(e.text, _ltrb(e.bbox)) for e in mine]
+            inside = self.win.client_rect(win.hwnd) if self.win.client_rect else None  # 不含标题栏：标题栏里的字不标
+            for e, name in zip(mine, tags_mod.tag(spec, inside or win.rect, items, playing)):
+                e.tag = name
+            if spec.sliding and playing:
+                sliding.update((id(e), spec.sliding) for e in mine)
+        if not sliding:
+            return None
+
+        def slid(event):
+            event.tag = sliding.get(id(event), event.tag)
+
+        return slid
 
     def _cached_lines(self, key: bytes):
         with self._ocr_cache_lock:
@@ -837,6 +1125,9 @@ class Pipeline:
             focus_reads = 0  # 切到窗口后的头两次读（马上一次、补读一次）还剩几次
             while not self._stop.is_set():
                 self._sleep_until(time.monotonic() + POLL)
+                if not self.uia_on:  # 再打开时从头读
+                    last_fg, tracker, self._uia_cover = None, uia_mod.Tracker(), None
+                    continue
                 item = self._latest
                 if item is None:
                     continue
@@ -862,6 +1153,7 @@ class Pipeline:
                 changed, last_read = False, now
                 wall = time.time()
                 nodes, limited = reader.read(fg, selection.visible_parts(item.windows, fg))
+                nodes = mask_nodes(nodes)  # 整个窗口一起看：说明没变、只有验证码变了时也认得出
                 self.uia_time.add(time.monotonic() - now)
                 if limited:
                     self.uia_limits += 1
@@ -878,12 +1170,15 @@ class Pipeline:
                     self._uia_cover = fg if enough else None
                 if self._stop.is_set():
                     return
-                for n in new:
+                spec = self.tagger.find(w.app, w.title) if self.tagger else None
+                names = tags_mod.tag(spec, w.rect, [tags_mod.Item(n.value or n.name, n.rect, n.role) for n in new],
+                                     self.playing.now(fg, now)) if spec else [None] * len(new)
+                for n, name in zip(new, names):
                     l, t, r, b = n.rect
                     cx, cy = (l + r) // 2, (t + b) // 2
                     num, scr = find_screen(screens, cx, cy)
                     self.emit(UiaEvent(
                         frame=item.frame, ts=wall, app=w.app, role=n.role, name=n.name, value=n.value, state=n.state,
-                        bbox=[l, t, r - l, b - t], screen=num,
+                        bbox=[l, t, r - l, b - t], screen=num, tag=name,
                         region=region_of(cx - scr["left"], cy - scr["top"], scr["width"], scr["height"]),
                     ))

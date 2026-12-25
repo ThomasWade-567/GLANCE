@@ -42,6 +42,7 @@ class ChangeTracker:
         self.max_wait = max_wait
         self.settle = settle
         self.scale = scale
+        self.moving: set[Box] = set()  # 最近一次给出的区域里，还没停稳、等太久被强制识别的
         self.changed = False  # 最近一次 update() 有没有格子变了（自适应帧率用）
         self._small = cell // scale  # 缩小后每个格子的边长
         self._prev: np.ndarray | None = None  # 上一帧缩小后的灰度图
@@ -89,6 +90,26 @@ class ChangeTracker:
         self.changed = bool(changed.any())
         return self._ready(now, changed)
 
+    def moving_share(self, box: Box, now: float, within: float = 1.0) -> float:
+        """box 里最近 within 秒变过的格子占多少（0~1）。"""
+        if self._last_change is None:
+            return 0.0
+        rows, cols = self._last_change.shape
+        cells = self._cells_of([box], rows, cols)
+        if not cells:
+            return 0.0
+        r0, c0, r1, c1 = cells[0]
+        return float((self._last_change[r0:r1, c0:c1] > now - within).mean())
+
+    def settled(self, box: Box, now: float) -> bool:
+        """box 里现在没有正在变的、也没有等着停稳的格子。"""
+        if self._last_change is None:
+            return False
+        for r0, c0, r1, c1 in self._cells_of([box], *self._last_change.shape):
+            if np.isfinite(self._dirty_since[r0:r1, c0:c1]).any() or now - self._last_change[r0:r1, c0:c1].max() < self.settle:
+                return False
+        return True
+
     def poll(self, now: float) -> list[Box]:
         """没有新帧时调用：画面没变，看看有没有区域已经停稳了。"""
         if self._dirty_since is None:
@@ -122,6 +143,7 @@ class ChangeTracker:
         w, h = self._size
         dirty = np.isfinite(self._dirty_since)
         ready = []
+        self.moving = set()
         for r0, c0, r1, c1 in _connected_boxes(dirty):
             block = (slice(r0, r1 + 1), slice(c0, c1 + 1))
             settled = now - self._last_change[block].max() >= self.settle
@@ -130,6 +152,8 @@ class ChangeTracker:
                 continue
             self._dirty_since[block] = np.inf
             ready.append(self._to_pixels(r0, c0, r1, c1, rows, cols, w, h))
+            if not settled:
+                self.moving.add(ready[-1])
         return ready
 
     def _to_pixels(self, r0, c0, r1, c1, rows, cols, w, h) -> Box:

@@ -1,4 +1,4 @@
-"""内置插件：builtin:console（控制台）、builtin:logfile（日志文件）、builtin:model（看图/语言模型，见 model_plugin.py）、builtin:scene（当前局面，见 scene_plugin.py）、builtin:labels（画面标签，见 labels.py）、builtin:objects（物体检测，见 objects.py）、builtin:motion（视角/移动检测，见 motion.py）、builtin:mcp（只读 MCP 接口，见 mcp.py）。
+"""内置插件：builtin:console（控制台）、builtin:logfile（日志文件）、builtin:model（看图/语言模型，见 model_plugin.py）、builtin:scene（当前局面，见 scene_plugin.py）、builtin:labels（画面标签，见 labels.py）、builtin:objects（物体检测，见 objects.py）、builtin:motion（视角/移动检测，见 motion.py）、builtin:memory（长期记忆，见 memory.py）、builtin:mcp（只读 MCP 接口，见 mcp.py）。
 
 它们和普通插件走同一套分发器（自己的线程、队列、出错隔离），只是代码在 glance 包里。
 """
@@ -61,9 +61,11 @@ class LogFile:
             self._file.close()
 
 
-def factories(log_dir: Path, started: datetime, full: bool = False) -> dict:
-    """内置插件名 -> 用 options 创建插件对象的函数。full：满载档（见 __main__.power）。"""
-    shared: dict = {}  # builtin:objects 建好后放在这里，builtin:mcp 的 look_at 借用它的检测模型
+def factories(log_dir: Path, started: datetime, full: bool = False, features=None, shared: dict | None = None) -> dict:
+    """内置插件名 -> 用 options 创建插件对象的函数。full：满载档（见 __main__.power）；features：AI 能开关的功能（见 features.py），None = 不能开关。
+
+    shared：建好的插件放在这里，别的插件借用：builtin:mcp 的 look_at 借 builtin:objects 的检测模型，search_history 搜 builtin:memory。"""
+    shared = {} if shared is None else shared
 
     return {
         "builtin:console": lambda options: Console(options),
@@ -73,14 +75,22 @@ def factories(log_dir: Path, started: datetime, full: bool = False) -> dict:
         "builtin:labels": lambda options: _labels(options),
         "builtin:motion": lambda options: _motion(options),
         "builtin:objects": lambda options: _objects(options, log_dir, shared, full),
-        "builtin:mcp": lambda options: _mcp(options, log_dir, shared),
+        "builtin:memory": lambda options: _memory(options, log_dir, shared),
+        "builtin:mcp": lambda options: _mcp(options, log_dir, shared, features),
     }
 
 
-def _mcp(options: dict, log_dir: Path, shared: dict):
+def _mcp(options: dict, log_dir: Path, shared: dict, features):
     from .mcp import McpPlugin
 
-    return McpPlugin(options, log_dir, objects=lambda: shared.get("objects"))
+    return McpPlugin(options, log_dir, objects=lambda: shared.get("objects"), memory=lambda: shared.get("memory"), features=features)
+
+
+def _memory(options: dict, log_dir: Path, shared: dict):
+    from .memory import MemoryPlugin
+
+    shared["memory"] = MemoryPlugin(options, log_dir)
+    return shared["memory"]
 
 
 def _motion(options: dict):
