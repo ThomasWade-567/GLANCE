@@ -140,9 +140,10 @@ def _b64(data: bytes) -> str:
 class Ollama(Provider):
     name = "ollama"
 
-    def __init__(self, *args, num_ctx: int = NUM_CTX, **kwargs):
+    def __init__(self, *args, num_ctx: int = NUM_CTX, temperature: float | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.num_ctx = num_ctx  # 每次都发同一个值：值一变 Ollama 就要重新加载模型
+        self.temperature = temperature  # 不写就用模型自己的
         self.think_off = True  # Qwen3.5 默认会先「思考」很久；发 think: false 关掉。不支持就不再发
 
     def chat(self, prompt, images=None, timeout=TIMEOUT, system=None):
@@ -152,6 +153,8 @@ class Ollama(Provider):
         messages = ([{"role": "system", "content": system}] if system else []) + [msg]
         body = {"model": self.model, "messages": messages, "stream": False,
                 "options": {"num_predict": self.max_tokens, "num_ctx": self.num_ctx}}
+        if self.temperature is not None:
+            body["options"]["temperature"] = self.temperature
         if self.think_off:
             try:
                 data = self._post(f"{self.base_url}/api/chat", {**body, "think": False}, {}, timeout)
@@ -168,6 +171,10 @@ class Ollama(Provider):
     def warm_up(self, timeout=LOCAL_TIMEOUT):
         # 不带消息的请求只加载模型、不生成回答（Ollama 的官方用法）
         self._post(f"{self.base_url}/api/chat", {"model": self.model, "messages": [], "options": {"num_ctx": self.num_ctx}}, {}, timeout)
+
+    def pull(self, timeout: float = 3600) -> None:
+        """让 Ollama 下载这个模型，下完才返回。"""
+        self._post(f"{self.base_url}/api/pull", {"model": self.model, "stream": False}, {}, timeout)
 
     def unload(self, timeout=30):
         # keep_alive 为 0：马上从显存里卸载（Ollama 的官方用法）

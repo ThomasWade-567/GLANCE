@@ -10,6 +10,10 @@
 **录**：双击 `record.bat`，照着菜单做。录像在 `eval/clips/`，只留在本机，不进仓库。屏蔽的软件存盘前就已经涂黑，窗口标题也不存。
 没被屏蔽的软件会原样录下来，录的时候别打开含隐私的页面。
 
+第 20 段起是 `eval/pages/` 里的网页，内容都是编的。选了编号会自己用 Edge 全屏打开、自己演，正确答案一起存进录像文件夹，不用再写。
+不进菜单直接录：`python -m eval.record 20 21`。网页里的小照片来自 scikit-image：猫和咖啡是 CC0，火箭由 SpaceX 放入公有领域。
+第 27、28 段要先下载视频：文件名、来源和许可写在 `27-video.html`、`28-animation.html` 开头，按原文件名放进 `eval/videos/`（不进仓库）。
+
 **写答案**：在录像的文件夹里放一个 `answers.json`。用 `python -m eval.clip eval/clips/03-article --every 5` 存出截图对照着写。时间都是录像里的第几秒。
 
 ```json

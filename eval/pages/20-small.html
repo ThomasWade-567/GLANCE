@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>考题二十</title>
+<link rel="stylesheet" href="common.css">
+<script src="common.js"></script>
+<style>
+  #photos img { position: absolute; }
+  .abs { position: absolute; white-space: nowrap; }
+  svg { fill: none; stroke: #333; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .dot { display: inline-block; width: 1rem; height: 1rem; border-radius: 50%; background: #2da44e; margin-right: 1rem; }
+  .dot.bad { background: #d1242f; }
+  #dots p { font-size: 1.3rem; margin: .6rem 0; }
+</style>
+<div class="scene" id="words">
+  <div class="abs" style="left:4rem;top:4rem;font-size:.8rem">图书馆周日上午九点开门</div>
+  <div class="abs" style="right:6rem;top:12rem;font-size:1rem">三号仓库还剩四十二箱苹果</div>
+  <div class="abs" style="left:60rem;top:46rem;font-size:1.2rem">请把雨伞放在门口的架子上</div>
+  <div class="abs" style="left:10rem;bottom:8rem;font-size:1.5rem">下一班渡轮在码头东侧上船</div>
+  <div class="abs" style="right:5rem;bottom:3rem;font-size:.9rem">Bicycle parking is behind the station</div>
+</div>
+<div class="scene" id="icons">
+  <svg class="abs" viewBox="0 0 24 24" style="left:12rem;top:10rem;width:2rem"><path d="M3 6h18M8 6V4h8v2M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg>
+  <svg class="abs" viewBox="0 0 24 24" style="right:20rem;top:20rem;width:2.5rem"><path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4zM10 21h4"/></svg>
+  <svg class="abs" viewBox="0 0 24 24" style="left:70rem;top:45rem;width:3rem"><rect x="5" y="11" width="14" height="10"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+  <svg class="abs" viewBox="0 0 24 24" style="left:30rem;bottom:12rem;width:4rem"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
+  <svg class="abs" viewBox="0 0 24 24" style="right:40rem;bottom:20rem;width:5rem"><path d="M12 21C5 15 3 12 3 8a4.5 4.5 0 0 1 9-1 4.5 4.5 0 0 1 9 1c0 4-2 7-9 13z"/></svg>
+</div>
+<div class="scene" id="dots">
+  <p><span class="dot"></span>备份服务器</p>
+  <p><span class="dot" id="mail"></span>邮件服务器</p>
+  <p><span class="dot"></span>图片服务器</p>
+  <p><span class="dot"></span>打印服务器</p>
+</div>
+<div class="scene" id="photos">
+  <img src="img/chelsea.jpg" style="left:15rem;top:12rem;width:6rem">
+  <img src="img/coffee.jpg" style="left:80rem;top:50rem;width:6rem">
+  <img src="img/rocket.jpg" style="right:15rem;top:20rem;width:6rem">
+</div>
+<script>
+  show(0, "words"); show(15, "icons"); show(30, "dots"); show(45, "photos");
+  at(37, () => $("mail").classList.add("bad"));
+  at(52, () => document.querySelectorAll("#photos img").forEach(i => { i.style.width = "14rem"; }));
+</script>
+<script type="application/json" id="answers">
+{
+  "text": [
+    {"from": 0, "to": 15, "has": ["图书馆周日上午九点开门", "三号仓库还剩四十二箱苹果", "请把雨伞放在门口的架子上", "下一班渡轮在码头东侧上船", "Bicycle parking is behind the station"]},
+    {"from": 30, "to": 45, "has": ["备份服务器", "邮件服务器", "图片服务器", "打印服务器"]}
+  ],
+  "objects": [
+    {"from": 0, "to": 45, "has": []},
+    {"from": 45, "to": 60, "has": ["cat", "cup"], "maybe": ["rocket", "coffee", "spoon", "saucer", "plate", "table"]}
+  ],
+  "things": [
+    {"from": 0, "to": 15, "what": "文字", "height_pct": {"图书馆周日上午九点开门": 0.8, "Bicycle parking is behind the station": 0.9, "三号仓库还剩四十二箱苹果": 1.0, "请把雨伞放在门口的架子上": 1.2, "下一班渡轮在码头东侧上船": 1.5}},
+    {"from": 15, "to": 30, "what": "图标", "height_pct": {"垃圾桶": 2, "铃铛": 2.5, "锁": 3, "放大镜": 4, "爱心": 5}},
+    {"from": 30, "to": 45, "what": "状态小圆点", "height_pct": {"圆点": 1}},
+    {"from": 45, "to": 52, "what": "小照片", "height_pct": {"猫": 6, "咖啡杯": 6, "火箭": 6}},
+    {"from": 52, "to": 60, "what": "小照片变大", "height_pct": {"猫": 14, "咖啡杯": 14, "火箭": 14}}
+  ],
+  "happened": [{"at": 37, "what": "邮件服务器的圆点从绿变红"}]
+}
+</script>

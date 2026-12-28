@@ -5,6 +5,7 @@
 运行：python -m tests.test_objects
 """
 
+import json
 import logging
 import os
 import time
@@ -14,7 +15,7 @@ import numpy as np
 
 from glance.events import ObjectEvent
 from glance.mcp import event_line
-from glance.objects import (EXCLUDED, UI, Namer, ObjectsPlugin, detect_tiled, merge, parse_names, parse_replaces, postprocess,
+from glance.objects import (EXCLUDED, UI, Namer, ObjectsPlugin, detect_tiled, dfine_fix, merge, parse_names, parse_replaces, postprocess,
                             preprocess, summary, tile_boxes)
 from glance.state import source_tag, state_line
 from glance.textout import TextOutput
@@ -59,7 +60,7 @@ class FakeCtx:
 
 def make(answers, **options):
     det = FakeDetector(answers)
-    p = ObjectsPlugin({"tiles": 1, "min_gap_s": 0, **options}, detector_factory=lambda: det, start_thread=False)
+    p = ObjectsPlugin({"model": "nano", "tiles": 1, "min_gap_s": 0, **options}, detector_factory=lambda: det, start_thread=False)
     ctx = FakeCtx()
     p.setup(ctx)
     p.detector = det
@@ -356,7 +357,7 @@ def test_recheck_turns_itself_on_only_on_the_gpu_at_daily_power():
                     raise RuntimeError("no")
                 return object()
 
-            p = ObjectsPlugin({"model_dir": d, "siglip_dir": d, "download": False, **options}, detector_factory=lambda: det,
+            p = ObjectsPlugin({"model": "nano", "model_dir": d, "siglip_dir": d, "download": False, **options}, detector_factory=lambda: det,
                               namer_factory=namer, start_thread=False, full=full)
             p.setup(FakeCtx())
             assert p.load() and len(made) <= 1  # 复查用不了也照常认东西
@@ -416,6 +417,121 @@ def test_screen_origin_and_apps():
     run(p, ctx, 1, 3)
     assert ctx.grabs == [2] and ctx.events[0]["objects"][0]["bbox"] == [2565, -94, 7, 8]
     assert ctx.events[0]["screen"] == 2 and ctx.events[0]["app"] == "game.exe"
+
+
+def test_dfine_model_folder_score_and_names():
+    p = ObjectsPlugin({"model": "dfine-l"}, start_thread=False)
+    assert p.model_dir.name == "dfine-l" and p.min_score == 0.6
+    assert ObjectsPlugin({"model": "dfine-l", "min_score": 0.4}, start_thread=False).min_score == 0.4
+    p = ObjectsPlugin({"model": "nano"}, start_thread=False)
+    assert p.model_dir.name == "rfdetr-nano" and p.min_score == 0.5
+
+
+def test_default_model_depends_on_the_gpu(monkeypatch):
+    from glance import gpu
+
+    model = lambda **o: ObjectsPlugin(o, start_thread=False).model
+    monkeypatch.setattr(gpu, "available", lambda: True)
+    assert model() == "dfine-l" and model(device="cpu") == "nano" and model(model="nano") == "nano"
+    monkeypatch.setattr(gpu, "available", lambda: False)
+    assert model() == "nano"
+
+
+def test_dfine_input_is_not_normalized():
+    x = preprocess(np.full((40, 70, 3), 255, np.uint8), 640, normalize=False)
+    assert x.shape == (1, 3, 640, 640) and x.max() == 1.0
+
+
+def test_dfine_fix_adds_a_dimension_and_keeps_the_rest():
+    name = b"/model/decoder/integral/Identity_output_0"
+    numbers = np.linspace(-4, 4, 33, dtype=np.float32).tobytes()
+    tensor = b"\x08\x21\x10\x01\x42\x29" + name + b"J\x84\x01" + numbers
+    graph = b"\x0a\x04" + b"node" + b"\x2a\xb6\x01" + tensor + b"\x12\x01g"
+    data = b"\x08\x08" + b"\x12\x02ab" + b"\x3a" + bytes([len(graph) & 127 | 128, len(graph) >> 7]) + graph + b"\x42\x00"
+    fixed = tensor.replace(b"\x08\x21", b"\x08\x21\x08\x01", 1)
+    new = graph.replace(b"\x2a\xb6\x01" + tensor, b"\x2a\xb8\x01" + fixed)
+    assert dfine_fix(data) == b"\x08\x08" + b"\x12\x02ab" + b"\x3a" + bytes([len(new) & 127 | 128, len(new) >> 7]) + new + b"\x42\x00"
+
+
+def test_namer_top_drops_names_siglip_does_not_think_of():
+    class FakeEmbs:
+        text_embs = np.array([[0.5, 0], [0.49, 0], [0.48, 0], [0.47, 0], [0, 1.0]], np.float32)  # cat dog cup car (ui)
+
+        def embed(self, images):
+            return [np.array([1.0, 0.0], np.float32)] * len(images)
+
+    img = np.zeros((300, 300, 3), np.uint8)
+    found = [obj(n, 0.9, (i * 100, 10, 90, 90)) for i, n in enumerate(("cat", "cup", "car"))]
+    names = lambda top: [o["name"] for o in Namer(["cat", "dog", "cup", "car"], [], Path("x"), labeler=FakeEmbs(), top=top).name(img, found, 0.5)]
+    assert names(3) == ["cat", "cup"] and names(0) == ["cat", "cup", "car"]
+
+
+def test_namer_top_lets_both_models_decide_the_name():
+    class Embs:
+        # cat dog cup | llama | (ui)
+        text_embs = np.eye(5, dtype=np.float32)
+
+        def __init__(self, looks):
+            self.looks = looks
+
+        def embed(self, images):
+            return [np.array(v, np.float32) for v in self.looks]
+
+    def name(o, look, words=("llama",)):
+        look = look if words else [*look[:3], look[4], 0]
+        out = Namer(["cat", "dog", "cup"], [], Path("x"), labeler=Embs([look]), top=2, words=words).name(np.zeros((300, 300, 3), np.uint8), [o], 0.6)
+        assert all("also" not in k for k in out)
+        return [k["name"] for k in out]
+
+    likes_dog = [0.38, 0.4, 0.1, 0, 0]
+    box = (10, 10, 100, 100)
+    assert name(obj("dog", 0.55, box), likes_dog) == ["dog"]  # 把握不够 0.6，但 SigLIP 也说是狗
+    assert name(obj("dog", 0.45, box), likes_dog) == []
+    assert name(obj("cat", 0.7, box), likes_dog) == ["cat"]  # 猫排第二，把握够
+    assert name(obj("cat", 0.55, box), likes_dog) == []
+    assert name({**obj("cat", 0.55, box), "also": {"dog": 0.3}}, likes_dog) == ["dog"]  # 检测器的第二选择正好是 SigLIP 的第一名
+    assert name({**obj("cat", 0.45, box), "also": {"dog": 0.3}}, likes_dog) == []  # 太没把握，不改名
+    assert name(obj("cup", 0.9, box), likes_dog) == []  # 排第三
+    assert name(obj("cat", 0.9, box), [0.3, 0.4, 0.1, 0, 0]) == []  # 排第二，但差得远
+    assert name(obj("dog", 0.55, box), [0.03, 0.05, 0, 0, 0]) == []  # 排第一，但不怎么像
+    assert name(obj("cat", 0.55, box), [0.3, 0.2, 0.1, 0.4, 0]) == ["llama"]  # 检测器没有的名字，明显更像
+    assert name(obj("cat", 0.9, box), [0.3, 0.2, 0.1, 0.32, 0]) == ["cat"]  # 只像一点点：不改
+    assert name(obj("cat", 0.9, box), [0.3, 0.2, 0.1, 0.4, 0.5]) == []  # 其实是界面
+
+
+def test_no_word_for_people_or_what_they_wear():
+    from glance.objects import PEOPLE, WORDS, WORN
+
+    assert not [w for w in WORDS if PEOPLE.search(w) or w in WORN] and len(set(WORDS)) == len(WORDS)
+
+
+def test_postprocess_second_names_leave_people_out():
+    names = {1: "person", 17: "cat", 18: "dog", 75: "remote"}
+    logits = np.full((1, 91), -10.0, np.float32)
+    logits[0, [1, 17, 18, 75]] = [0.5, 1, 0, -3]
+    boxes = np.array([[0.5, 0.5, 0.2, 0.4]], np.float32)
+    assert "also" not in postprocess(boxes, logits, names, 200, 100, 0.5)[0]
+    assert list(postprocess(boxes, logits, names, 200, 100, 0.5, second=0.25)[0]["also"]) == ["dog"]
+
+
+def test_dfine_names_hide_what_people_wear(tmp_path, monkeypatch):
+    from glance import objects
+
+    class Session:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def get_outputs(self):
+            return []
+
+    labels = {"0": "None", "1": "Person", "2": "Sneakers", "3": "SUV", "4": "Lantern"}
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "d_fine", "id2label": labels}), encoding="utf-8")
+    (tmp_path / "preprocessor_config.json").write_text('{"size": {"height": 640, "width": 640}}', encoding="utf-8")
+    (tmp_path / "model.onnx").write_bytes(b"")
+    monkeypatch.setattr(objects, "dfine_fix", lambda data: data)
+    monkeypatch.setattr(objects, "open_session", lambda *a, **kw: Session())
+    det = objects.Detector(tmp_path)
+    assert det.names == {1: "person", 3: "car", 4: "lantern"} and not det.normalize and det.size == 640
 
 
 def test_bad_model_name():

@@ -31,17 +31,31 @@ class LogFile:
       format: "text"（默认，v0.1 的文字日志）或 "jsonl"（一行一个事件）
       path:   文件路径；相对路径放在日志文件夹（--log-dir，默认 logs）里。
               不写时为 glance-年月日-时分秒.log（jsonl 格式是 .jsonl）
+
+    daily：每天换一个新文件。开了自动清理时才这样（见 logstore.py），不然一直开着的 Glance 只写一个文件，旧内容永远不过期。
+    自己起了文件名的不换。
     """
 
-    def __init__(self, options: dict, log_dir: Path, started: datetime):
+    def __init__(self, options: dict, log_dir: Path, started: datetime, daily: bool = False):
         self.format = options.get("format", TEXT)
         if self.format not in (TEXT, JSONL):
             raise ValueError(tr("builtin:logfile 的 format 只能是 text 或 jsonl，现在是 {f!r}",
                                 "format of builtin:logfile must be text or jsonl, not {f!r}", f=self.format))
-        name = options.get("path") or f"glance-{started:%Y%m%d-%H%M%S}.{'log' if self.format == TEXT else 'jsonl'}"
-        self.path = log_dir / name
+        self._dir = log_dir
+        self.path = log_dir / (options.get("path") or self._name(started))
+        self._day = started.date() if daily and not options.get("path") else None
         self._file = None
         self._text = None
+
+    def _name(self, now: datetime) -> str:
+        return f"glance-{now:%Y%m%d-%H%M%S}.{'log' if self.format == TEXT else 'jsonl'}"
+
+    def _new_day(self, now: datetime) -> None:
+        self._file.close()
+        self._day, self.path = now.date(), self._dir / self._name(now)
+        self._file = open(self.path, "a", encoding="utf-8")
+        if self._text is not None:
+            self._text.reopen(self._file)
 
     def setup(self, ctx) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,6 +64,8 @@ class LogFile:
             self._text = TextOutput(self._file, console=False)
 
     def on_event(self, event: dict) -> None:
+        if self._day is not None and (now := datetime.now()).date() != self._day:
+            self._new_day(now)
         if self._text is not None:
             self._text(event)
         else:
@@ -61,7 +77,8 @@ class LogFile:
             self._file.close()
 
 
-def factories(log_dir: Path, started: datetime, full: bool = False, features=None, shared: dict | None = None) -> dict:
+def factories(log_dir: Path, started: datetime, full: bool = False, features=None, shared: dict | None = None,
+              daily_logs: bool = False) -> dict:
     """内置插件名 -> 用 options 创建插件对象的函数。full：满载档（见 __main__.power）；features：AI 能开关的功能（见 features.py），None = 不能开关。
 
     shared：建好的插件放在这里，别的插件借用：builtin:mcp 的 look_at 借 builtin:objects 的检测模型，search_history 搜 builtin:memory。"""
@@ -69,7 +86,7 @@ def factories(log_dir: Path, started: datetime, full: bool = False, features=Non
 
     return {
         "builtin:console": lambda options: Console(options),
-        "builtin:logfile": lambda options: LogFile(options, log_dir, started),
+        "builtin:logfile": lambda options: LogFile(options, log_dir, started, daily_logs),
         "builtin:model": lambda options: _model(options, log_dir),
         "builtin:scene": lambda options: _scene(options, log_dir),
         "builtin:labels": lambda options: _labels(options),

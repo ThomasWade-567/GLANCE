@@ -211,6 +211,37 @@ def test_uia_can_be_turned_on_and_off_while_running():
     pipe.check()
 
 
+def test_controls_event_says_which_switches_are_still_there():
+    class Pages(FakeReader):
+        nodes, limited = [uia.Node("check_box", "提醒我", (10, 10, 30, 20), None, "on"), uia.Node("text", "正文", (10, 40, 30, 50))], False
+
+        def read(self, hwnd, visible):
+            return list(self.nodes), self.limited
+
+    reader, events = Pages(), []
+    pipe = make([FakeSource()], Selection(DENY, []), FakeOCR, Emitter(events.append), fake_win([EDITOR], fg=1), uia=reader)
+
+    def read_again():
+        with pipe._uia_lock:
+            pipe._uia_boxes.append((10, 10, 50, 50))
+        time.sleep(1.2)
+        return [[c["name"] for c in e["controls"]] for e in events if e["type"] == "controls"]
+
+    pipe.start()
+    time.sleep(0.6)
+    assert [e["controls"] for e in events if e["type"] == "controls"] == [[{"name": "提醒我", "state": "on"}]]
+    reader.nodes, reader.limited = [uia.Node("toggle", "深色", (10, 10, 30, 20), None, "off")], True
+    assert read_again() == [["提醒我"], ["提醒我", "深色"]]  # 没读全：没读到的不算不在了
+    reader.limited = False
+    assert read_again()[2:] == [["深色"]]
+    assert read_again()[3:] == []  # 没变就不再发
+    pipe.uia_on = False
+    time.sleep(0.4)
+    pipe.stop()
+    pipe.check()
+    assert [e["controls"] for e in events if e["type"] == "controls"][3:] == [[]]
+
+
 def test_uia_error_does_not_stop_glance():
     class Broken(FakeReader):
         def read(self, hwnd, visible):

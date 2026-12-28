@@ -10,11 +10,13 @@
 没有的部分就不写。
 """
 
+from .trend import english
+from .uia import SWITCH_ROLES
+
 RECENT_S = 10.0  # 「刚刚」= 最近这么多秒
 TEXT_LINES = 5  # 最多写几行屏幕文字
 TEXT_CHARS = 60  # 每行最多几个字
 CONTROLS = 8  # 状态行里最多写几个开关/勾选框
-SWITCH_ROLES = {"toggle", "check_box", "radio_button"}  # 「拨一下就变」的控件：状态行列出来，变了推送
 SURE = 0.9  # OCR 把握低于这个时写出百分比
 
 
@@ -34,6 +36,8 @@ def source_tag(e: dict) -> str:
         return " (guess)"
     if kind == "object":
         return " (detector guess)"
+    if kind == "trend":
+        return " (ocr)" if e.get("what") == "number" else " (estimate)"
     if kind == "motion":
         return " (estimate)"
     if kind == "icon" and e.get("score") is not None:
@@ -88,6 +92,10 @@ def state_line(ctx, focus: dict | None, label: dict | None) -> str:
     if just:
         parts.append("just now (estimate): " + "; ".join(f"{e.get('text', '')} ({_ago(now, e.get('ts', now))})" for e in just[-3:]))
 
+    trends = ctx.recent("trend", RECENT_S)
+    if trends:
+        parts.append("numbers and bars: " + "; ".join(f"{english(e)}{source_tag(e)} ({_ago(now, e.get('ts', now))})" for e in trends[-3:]))
+
     shown: dict[str, dict] = {}
     for e in ctx.recent("icon", 300):  # 出现了还没消失的图标
         if e.get("state") == "appear":
@@ -100,7 +108,7 @@ def state_line(ctx, focus: dict | None, label: dict | None) -> str:
     if rules:
         parts.append("rules: " + "; ".join(_cut(e.get("text") or e.get("name", "")) for e in rules[-3:]))
 
-    controls = current_controls(ctx.recent("uia", 300), app)
+    controls = current_controls(ctx.recent("uia", 300) + ctx.recent("controls", 300), app)
     if controls:
         parts.append("controls (uia): " + ", ".join(f"{_cut(n)} [{st}]" for n, st in controls[-CONTROLS:]))
 
@@ -124,9 +132,13 @@ def state_line(ctx, focus: dict | None, label: dict | None) -> str:
 
 def current_controls(events: list, app: str) -> list[tuple[str, str]]:
     """最近读到的、app 里的开关/勾选框/单选框现在的状态：[(名字, 状态)]，按最后一次读到的先后排。
-    单选框只列选中的那个（没选中的太多，没用）。"""
+    单选框只列选中的那个（没选中的太多，没用）。events 里有 controls 事件时，最后一次它没提到的已经不在屏幕上，不列。"""
     last: dict[str, str] = {}
     for e in sorted(events, key=lambda e: e.get("ts", 0)):
+        if e.get("type") == "controls":
+            now = {c["name"]: c["state"] for c in e["controls"]} if (e.get("app") or "").lower() == app.lower() else {}
+            last = {**{n: now[n] for n in last if n in now}, **now}
+            continue
         if e.get("role") not in SWITCH_ROLES or not e.get("state") or not e.get("name"):
             continue
         if app and (e.get("app") or "").lower() != app.lower():

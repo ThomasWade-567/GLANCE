@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>考题二十二</title>
+<link rel="stylesheet" href="common.css">
+<script src="common.js"></script>
+<style>
+  body { background: #e9ebee; }
+  .bar { position: absolute; left: 0; right: 0; top: 0; height: 9rem; background: #f8f9fa; border-bottom: .1rem solid #c8ccd1; padding: .6rem 3rem; font-size: 1.7rem; }
+  .paper { position: absolute; left: 50%; top: 13rem; width: 100rem; height: 90rem; margin-left: -50rem; background: #fff; padding: 7rem 10rem; box-shadow: 0 .2rem .8rem #0003; }
+  .grid { position: absolute; left: 0; right: 0; top: 9rem; bottom: 0; background: #fff; }
+  .grid table { font-size: 1.9rem; }
+  .grid td, .grid th { width: 24rem; padding: .6rem 1.5rem; }
+  .grid th { background: #f1f3f4; font-weight: normal; text-align: center; }
+  .num { text-align: right; }
+  .sel { outline: .3rem solid #1a73e8; outline-offset: -.3rem; }
+  .old { background: #b3d4fc; }
+</style>
+<div class="scene" id="doc">
+  <div class="bar">春游安排.docx<br>文件　编辑　查看　插入　格式　工具　帮助</div>
+  <div class="paper">
+    <h1>春游安排</h1>
+    <p>集合时间是星期六早上八点，地点在学校南门。</p>
+    <p><span id="line">午饭在湖边的餐厅吃，每人四十元。</span></p>
+    <p>请带好水壶和帽子，下午四点坐车回来。</p>
+  </div>
+</div>
+<div class="scene" id="sheet">
+  <div class="bar">水果店账本.xlsx<br><span id="fx">D2　=B2*C2</span></div>
+  <div class="grid"><table>
+    <tr><th></th><th>A</th><th>B</th><th>C</th><th>D</th></tr>
+    <tr><th>1</th><td>水果</td><td>单价</td><td>数量</td><td>小计</td></tr>
+    <tr><th>2</th><td>苹果</td><td class="num">6.50</td><td class="num" id="c2">20</td><td class="num" id="d2">130.00</td></tr>
+    <tr><th>3</th><td>香蕉</td><td class="num">4.20</td><td class="num" id="c3">35</td><td class="num" id="d3">147.00</td></tr>
+    <tr><th>4</th><td>葡萄</td><td class="num">12.80</td><td class="num" id="c4">15</td><td class="num" id="d4">192.00</td></tr>
+    <tr><th>5</th><td>合计</td><td></td><td class="num" id="c5">70</td><td class="num" id="d5">469.00</td></tr>
+    <tr><th>6</th><td>平均每箱</td><td></td><td class="num" id="c6">7</td><td class="num" id="d6">67.00</td></tr>
+  </table></div>
+</div>
+<script>
+  show(0, "doc"); show(20, "sheet");
+  at(7, () => $("line").classList.add("old"));
+  at(8, () => { $("line").classList.remove("old"); say("line", ""); });
+  [..."午饭自己带，在湖边的草地上野餐。"].forEach((c, i) => at(8.5 + i * 0.2, () => { $("line").textContent += c; }));
+  const cell = (t, id, v, fx) => at(t, () => {
+    document.querySelectorAll(".sel").forEach(e => e.classList.remove("sel"));
+    $(id).classList.add("sel"); say(id, v); say("fx", fx);
+  });
+  cell(26, "c2", "32", "C2　32"); at(26, () => { say("d2", "208.00"); say("c5", "82"); say("d5", "547.00"); say("d6", "78.14"); });
+  cell(31, "c4", "9", "C4　9"); at(31, () => { say("d4", "115.20"); say("c5", "76"); say("d5", "470.20"); say("d6", "67.17"); });
+  cell(37, "c6", "0", "C6　0"); at(37, () => say("d6", "#DIV/0!"));
+</script>
+<script type="application/json" id="answers">
+{
+  "text": [
+    {"from": 0, "to": 7, "has": ["春游安排", "集合时间是星期六早上八点，地点在学校南门。", "午饭在湖边的餐厅吃，每人四十元。", "请带好水壶和帽子，下午四点坐车回来。"]},
+    {"from": 12, "to": 20, "has": ["午饭自己带，在湖边的草地上野餐。"]},
+    {"from": 20, "to": 26, "has": ["水果店账本.xlsx", "单价", "数量", "小计", "苹果", "香蕉", "葡萄", "合计", "130.00", "147.00", "192.00", "469.00"]},
+    {"from": 26, "to": 31, "has": ["208.00", "547.00"]},
+    {"from": 31, "to": 37, "has": ["115.20", "470.20"]},
+    {"from": 37, "to": 45, "has": ["#DIV/0!"]}
+  ],
+  "objects": [{"from": 0, "to": 45, "has": []}],
+  "happened": [
+    {"at": 8, "what": "文档里关于午饭的一句话被删掉重写"},
+    {"at": 20, "what": "从文档换到表格"},
+    {"at": 26, "what": "苹果数量从 20 改成 32，小计和合计跟着变"},
+    {"at": 31, "what": "葡萄数量从 15 改成 9，小计和合计跟着变"},
+    {"at": 37, "what": "除数改成 0，公式报错"}
+  ]
+}
+</script>

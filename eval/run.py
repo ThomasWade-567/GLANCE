@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import _thread
 from datetime import datetime
 from pathlib import Path
@@ -114,7 +115,7 @@ def play(folder: Path, out: Path) -> None:
 # ---- 打分 ----
 
 def _plain(s: str) -> str:
-    return "".join(s.split()).lower()
+    return "".join(unicodedata.normalize("NFKC", s).split()).lower()  # ℃ 和 °C、全角和半角算一样
 
 
 def text_accuracy(want: str, got: str) -> float:

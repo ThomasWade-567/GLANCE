@@ -4,14 +4,17 @@
 这个插件每秒看一眼前台窗口所在的屏幕，用物体检测模型框出这些东西，
 看到的东西变了（多了、少了、换了）才发一个 object 事件：每个东西的名字、把握、位置框。
 
-    {"name": "builtin:objects", "enabled": true, "options": {"model": "nano", "min_score": 0.5}}
+    {"name": "builtin:objects", "enabled": true}
 
 - 模型是 RF-DETR（Roboflow，Apache-2.0），COCO 的 80 类常见物体，ONNX 格式，用 onnxruntime 在本机跑，画面不出电脑。
   第一次用时从 Hugging Face（onnx-community）下载到 models/rfdetr-<model>/（nano 约 110 MB）；也可以自己放进去。
-  model：nano（默认，最快）/ small / medium（更准，更慢）。
+  model：nano（最快）/ small / medium（更准，更慢）。
 - 人（person）默认丢掉。people_apps 里列出的程序在前台时才看人（比如视频播放器）：只知道「有个人」、在哪、往哪走，
   不认是谁，也不分敌我。公平原则：不要用在和真人对战的游戏里，那等于报敌人的位置。
   只看物品、物体和场景里的东西。
+- 不写 model 时：显卡能用（见 gpu.available）用 dfine-l，否则用 nano。
+  dfine-s / dfine-m / dfine-l 是 D-FINE（Apache-2.0，Objects365 的 365 类，见 README），认识的东西多，也更吃显卡。
+  鞋、手套、眼镜这些穿戴在人身上的不报：报了就等于说那里有人。
 - 这是「模型猜的」：每个东西都带把握（0~1），给 AI 时标成 (detector guess)。
 - 画面没变就不跑；屏蔽的窗口照样是黑的。有显卡版 onnxruntime（DirectML / CUDA）时自动用显卡，否则用 CPU。
 - classes（可选）：只要这几类，如 ["cat", "dog"]；apps（可选）：只在这几个程序在前台时看。
@@ -25,6 +28,7 @@
 - 跟踪（第 3 步，track，默认开）：给每个东西编号，哪个出现了、往哪移动了、哪个消失了，写在 object 事件的 changes 里
   （见 track.py）。同名的有 3 个以上时对不准谁是谁，只报总数。
 - zoom（可选，默认关）：放大再认。没认出东西的地方有动静时，把那一小块裁出来，让同一个模型再认一次（见 Zoomer）。
+- second_look（可选，默认关）：再看一眼。把每样新认出的东西裁下来，问本机的看图模型对不对，不对就不报（见 second_look.py）。
 - suspect（可选，默认关）：很小、认不出、但一直在往一个方向挪的东西（比如视频里远处的车），放大裁下来问看图模型
   「这是什么」，回答作为 model 事件发出（trigger 是 "suspect"）。不求及时，every_s 秒最多问一次：
 
@@ -46,21 +50,46 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import gpu
 from .events import region_label
 from .i18n import tr
+from .second_look import SecondLook, wanted
 from .track import CARRIED, CROWD, ObjectTracker, SuspectWatch, box_changed, camera_moving, change_text, direction_label, fine_gray, look_of, moving_cells, \
     overlap, picture_shift
 from .labels import MODEL_FILES as SIGLIP_FILES, MODEL_NAME as SIGLIP_NAME, Labeler, changed, download, open_session, parse_labels, \
     scores, thumb
 
-MODELS = ("nano", "small", "medium")
-MODEL_URL = "https://huggingface.co/onnx-community/rfdetr_{m}-ONNX/resolve/main/"
+MODELS = {  # 配置里的 model -> (Hugging Face onnx-community 里的仓库, 本地文件夹)
+    **{m: (f"rfdetr_{m}-ONNX", f"rfdetr-{m}") for m in ("nano", "small", "medium")},
+    **{f"dfine-{m}": (f"dfine_{m}_obj365-ONNX", f"dfine-{m}") for m in ("s", "m", "l")},
+}
+MODEL_URL = "https://huggingface.co/onnx-community/{repo}/resolve/main/"
 MODEL_FILES = {  # 本地文件名 -> 仓库里的路径
     "model.onnx": "onnx/model.onnx",  # 不量化，更准（nano 约 110 MB）
     "config.json": "config.json",  # 类别名
     "preprocessor_config.json": "preprocessor_config.json",  # 输入大小
 }
 EXCLUDED = frozenset({"person"})  # 公平原则：默认不看人，只有 people_apps 里的程序在前台时才留下
+DFINE_NAMES = {  # D-FINE 的类别名 -> 我们用的（没列的只改成小写）；分得太细的合成一类，免得同一辆车一会儿叫 suv 一会儿叫 car
+    "suv": "car", "sports car": "car", "van": "car", "pickup truck": "truck", "heavy truck": "truck", "monitor/tv": "tv", "wild bird": "bird",
+    "pigeon": "bird", "dinning table": "dining table", "coffee table": "table", "side table": "table", "machinery vehicle": "work vehicle",
+    "barrel/bucket": "barrel", "cabinet/shelf": "cabinet", "handbag/satchel": "handbag", "bowl/basin": "bowl", "picture/frame": "picture frame",
+    "trash bin can": "trash can", "canned": "can", "head phone": "headphones", "street lights": "street light", "other fish": "fish",
+}
+WORN = frozenset({  # D-FINE 认识的穿戴在人身上的东西：报「手套、靴子」就等于说那里有人，和人一样不报
+    "sneakers", "other shoes", "leather shoes", "boots", "sandals", "slippers", "high heels", "skating and skiing shoes", "hat", "helmet",
+    "gloves", "glasses", "bracelet", "necklace", "ring", "belt", "tie", "bow tie", "watch", "mask"})
+WORDS = (  # D-FINE 没有、但很常见的东西：框是 D-FINE 找到的，名字由 SigLIP 改。不放像人的（雕像、机器人）和穿戴在人身上的
+    "alpaca", "llama", "goat", "squirrel", "turtle", "fox", "wolf", "tiger", "leopard", "snake", "frog", "lizard", "crocodile", "kangaroo",
+    "koala", "panda", "rhinoceros", "hippopotamus", "hedgehog", "raccoon", "otter", "owl", "eagle", "peacock", "ostrich", "flamingo", "turkey",
+    "shark", "whale", "octopus", "starfish", "snail", "spider", "bee", "beetle", "dragonfly", "caterpillar", "dinosaur", "dragon", "teddy bear",
+    "tree", "palm tree", "christmas tree", "cactus", "bush", "grass", "leaf", "log", "rock", "crystal", "door", "gate", "window", "stairs",
+    "fence", "wall", "building", "house", "tower", "castle", "pagoda", "lighthouse", "windmill", "bridge", "fountain", "well", "fireplace",
+    "campfire", "chimney", "tire", "wheel", "tank", "tractor", "forklift", "excavator", "bulldozer", "rocket", "spaceship", "satellite",
+    "submarine", "hovercraft", "treasure chest", "wooden crate", "cardboard box", "shipping container", "gas cylinder", "storage tank",
+    "generator", "pipe", "sword", "shield", "axe", "bow and arrow", "cannon", "bomb", "pickaxe", "anvil", "torch", "flashlight",
+    "sewing machine", "game controller", "vending machine", "mailbox", "gravestone", "swimming pool", "chandelier", "bookshelf", "curtain",
+    "rug", "hourglass", "telescope", "microscope", "syringe", "first aid kit", "jerrycan", "rope", "chain", "coin", "gemstone")
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 
@@ -71,6 +100,14 @@ APPEAR_S = 1.0  # 看得勤时按秒数确认：连续看到这么久才算出�
 PAN_LOOKS = 5  # 判断画面平移时，最多和这么多次之前的画面比
 GONE_S = 1.6  # 连续这么久看不到才算消失（真视频里检测器常常一连漏看几次，椅子没动也会「消失又出现」）
 MIN_SCORE = 0.5
+DFINE_SCORE = 0.6  # D-FINE 认识 365 类，猜错的机会也多，要求更有把握
+DFINE_TOP = 2  # 复查 D-FINE 时，SigLIP 在它认识的所有名字里，要把这个名字排进前这么多名
+AGREED = 0.1  # SigLIP 说得清楚时，门槛可以低这么多（D-FINE 0.6 -> 0.5）
+SECOND_SCORE = 0.25  # SigLIP 排第一的名字，D-FINE 自己给的把握也有这么多：改用这个名字（D-FINE 常把正确的排在第二）
+# 下面这些数是 SigLIP 的相似度，在公开照片（Open Images）上挑、换一批照片检查过，再用测试录像验证
+RANK2_GAP, RANK2_LIKE = 0.03, 0.09  # D-FINE 的名字在 SigLIP 那里只排第二：和第一名最多差这么多，而且至少这么像
+CLEAR_LEAD, CLEAR_LIKE = 0.02, 0.11  # D-FINE 把握不够，或者改用它的第二选择：要领先别的名字这么多，而且至少这么像
+WORD_LEAD, WORD_LIKE = 0.035, 0.128  # 改成 WORDS 里的名字：要比 D-FINE 的所有名字都像，领先这么多，而且至少这么像
 CONFIRM = 2
 MIN_CHANGE = 0.01  # 和上次看的画面相比变化小于 1% 就不跑模型
 MAX_OBJECTS = 20  # 一个事件里最多列这么多个
@@ -110,18 +147,59 @@ PEOPLE = re.compile(r"\b(person|people|persons|player|players|enemy|enemies|huma
                     r"character|characters|opponent|opponents|npc|npcs|teammate|teammates)\b|人|玩家|敌|角色|队友|对手", re.I)
 
 
-def preprocess(bgr: np.ndarray, size: int) -> np.ndarray:
-    """BGR 画面 -> 模型输入 [1, 3, size, size]：整张缩放（不裁剪），RGB，按 ImageNet 均值/方差归一化（和 RF-DETR 训练时一样）。"""
+def preprocess(bgr: np.ndarray, size: int, normalize: bool = True) -> np.ndarray:
+    """BGR 画面 -> 模型输入 [1, 3, size, size]：整张缩放（不裁剪），RGB，按 ImageNet 均值/方差归一化（和 RF-DETR 训练时一样；D-FINE 不用）。"""
     if bgr.ndim == 2:
         bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
     small = cv2.resize(bgr, (size, size), interpolation=cv2.INTER_AREA)
     rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    return ((rgb - MEAN) / STD).transpose(2, 0, 1)[None].astype(np.float32)
+    return ((rgb - MEAN) / STD if normalize else rgb).transpose(2, 0, 1)[None].astype(np.float32)
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes(out) + bytes([n])
+
+
+def _read_varint(data: bytes, at: int) -> tuple[int, int]:
+    """返回 (数, 后面的位置)。"""
+    n = shift = 0
+    while True:
+        b = data[at]
+        n, at, shift = n | (b & 127) << shift, at + 1, shift + 7
+        if b < 128:
+            return n, at
+
+
+def dfine_fix(data: bytes) -> bytes:
+    """D-FINE 有一步是「矩阵乘 33 个数的一维向量」，DirectML 会悄悄算错（几乎什么都认不出，也不报错）。
+    在模型文件的内容里把这组数的形状 [33] 改成 [33, 1]，结果一样，DirectML 就算对了。
+
+    ONNX 是 protobuf：形状多写一个 1（两个字节 08 01），再把包着它的两层（这组数、整张图）的长度各加 2。"""
+    name = b"/model/decoder/integral/Identity_output_0"
+    tensor = b"\x08\x21\x10\x01\x42" + _varint(len(name)) + name + b"J\x84\x01"  # 形状 33、float、名字、132 字节的数
+    start = data.index(tensor)
+    size = _varint(len(tensor) + 132)
+    if data[start - len(size):start] != size:
+        raise ValueError("unexpected D-FINE model file")
+    at = 0
+    while True:  # 最外层里找到整张图（第 7 项）
+        key, at = _read_varint(data, at)
+        value, after = _read_varint(data, at)
+        if key == 7 << 3 | 2:
+            break
+        at = after + (value if key & 7 == 2 else 0)
+    return b"".join((data[:at], _varint(value + 2), data[after:start - len(size)], _varint(len(tensor) + 134),
+                     b"\x08\x21\x08\x01", data[start + 2:]))
 
 
 def postprocess(boxes: np.ndarray, logits: np.ndarray, names: dict[int, str], width: int, height: int,
-                min_score: float, classes: set[str] | None = None, people: bool = False) -> list[dict]:
+                min_score: float, classes: set[str] | None = None, people: bool = False, second: float = 0.0) -> list[dict]:
     """模型输出 -> [{"name", "score", "bbox": [x, y, w, h]}]（bbox 是输入图片的像素），按把握从高到低。
+    second > 0：把握有这么多的别的名字也带上（"also": {名字: 把握}，没有人），给 Namer 用。
 
     boxes [N, 4] 是 0~1 的 (中心x, 中心y, 宽, 高)；logits [N, 类别数] 每类单独 sigmoid（DETR 不用 NMS）。
     不认识的类别号、不在 classes 里的都丢掉；person 只有 people 为真时才留下。"""
@@ -140,8 +218,14 @@ def postprocess(boxes: np.ndarray, logits: np.ndarray, names: dict[int, str], wi
         x1, y1 = min(cx + bw / 2, 1.0), min(cy + bh / 2, 1.0)
         if x1 <= x0 or y1 <= y0:
             continue
+        also: dict[str, float] = {}
+        for c in np.flatnonzero(probs[i] >= second) if second else ():
+            n = names.get(int(c))
+            if n and n != name and n not in EXCLUDED and (not classes or n in classes):
+                also[n] = max(also.get(n, 0.0), float(probs[i, c]))
         out.append({"name": name, "score": round(float(score[i]), 3),
-                    "bbox": [round(x0 * width), round(y0 * height), round((x1 - x0) * width), round((y1 - y0) * height)]})
+                    "bbox": [round(x0 * width), round(y0 * height), round((x1 - x0) * width), round((y1 - y0) * height)],
+                    **({"also": also} if also else {})})
     return out
 
 
@@ -265,7 +349,8 @@ class Namer:
     每个框只在这几个里选：检测器给的类别、自定义名字、界面（UI）。不在 80 类里乱选，免得把好好的猫改成别的。"""
 
     def __init__(self, coco: list[str], names: list[tuple[str, list[str]]], model_dir: Path,
-                 device: str = "auto", threads: int = THREADS, labeler=None, replaces: dict[str, str] | None = None):
+                 device: str = "auto", threads: int = THREADS, labeler=None, replaces: dict[str, str] | None = None,
+                 top: int = 0, words: tuple[str, ...] = ()):
         self.custom = [n for n, _ in names]
         # replaces：检测器的某一类直接换成自定义名字（如 remote -> 遥控器）。意思一样的两个名字放在一起比，
         # 把握会对半分，同一张图里会一个叫 remote、一个叫遥控器，所以这种情况由配置写明，不让它们比
@@ -273,14 +358,41 @@ class Namer:
         unknown = [c for c in self.replaces if c not in coco]
         if unknown:
             raise ValueError(tr("replaces 里的 {c} 不是检测器认识的类别", "{c} in replaces is not a detector class", c=", ".join(unknown)))
-        labels = [(c, [f"a photo of a {c}"]) for c in coco] + names + [(UI, UI_TEXTS)]
+        taken = {*coco, *self.custom}
+        words = [w for w in words if w not in taken]
+        labels = [(c, [f"a photo of a {c}"]) for c in [*coco, *words]] + names + [(UI, UI_TEXTS)]
         self.labeler = labeler or Labeler(labels, model_dir, device, threads)
         self.index = {n: i for i, (n, _) in enumerate(labels)}
+        self.words, self.labels = words, [n for n, _ in labels]
+        self.coco, self.top = len(coco), top  # top > 0：检测器给的名字要排进 SigLIP 心里的前 top 名，否则当作认错（见 _judge）
         self.lock = threading.Lock()  # 和 Detector.lock 一样
+
+    def _judge(self, o: dict, emb: np.ndarray, min_score: float) -> dict | None:
+        """top > 0 时：两个模型合起来决定这个框叫什么；None = 说不准，不报。"""
+        if o["score"] < round(min_score - AGREED, 3):
+            return None
+        like = self.labeler.text_embs @ emb
+        ui, names, words = like[self.index[UI]], like[:self.coco], like[self.coco:self.coco + len(self.words)]
+        first, word = float(names.max()), float(words.max()) if len(words) else -1.0
+        own = float(like[self.index[o["name"]]])
+        rank = int((names > own).sum()) + 1
+        renamed = {**o, "detector_name": o["name"], "named_by": "siglip"}
+        if word >= max(first + WORD_LEAD, WORD_LIKE, ui):
+            return {**renamed, "name": self.words[int(words.argmax())]}
+        if own >= ui:
+            if rank == 1 and (o["score"] >= min_score or own >= max(word + CLEAR_LEAD, CLEAR_LIKE)):
+                return o
+            if 1 < rank <= self.top and o["score"] >= min_score and own >= max(first - RANK2_GAP, RANK2_LIKE):
+                return o
+        if rank > 1 and first >= max(own + CLEAR_LEAD, CLEAR_LIKE, ui):
+            name = self.labels[int(names.argmax())]
+            if o.get("also", {}).get(name, 0) >= SECOND_SCORE:
+                return {**renamed, "name": name}
+        return None
 
     def name(self, bgr: np.ndarray, objects: list[dict], min_score: float, name_score: float = NAME_SCORE) -> list[dict]:
         """返回留下的框（按检测器把握从高到低）。改了名的带 named_by="siglip"、detector_name；都带 name_score。
-        检测器把握低于 min_score 的框只有被改成自定义名字才留下。"""
+        检测器把握低于 min_score 的框，只有被改成自定义名字、或 SigLIP 也这么认为（见 _judge）才留下。"""
         out = []
         look = []
         for o in objects:  # 小框和排在 MAX_NAMED 之后的：照检测器的结果（replaces 照样换名字）
@@ -296,6 +408,12 @@ class Namer:
             cand = [alias, UI] if alias else [o["name"], *[c for c in self.custom if c not in self.replaces.values()], UI]
             s = scores(emb, self.labeler.text_embs[[self.index.get(c, self.index[UI]) for c in cand]])
             best = int(s.argmax())
+            judge = self.top and not alias and o["name"] not in EXCLUDED and not (0 < best < len(cand) - 1 and s[best] >= name_score)
+            if judge:
+                told = self._judge(o, emb, min_score)
+                if told:
+                    out.append({**told, "name_score": round(float(s[0]), 3)})
+                continue
             if cand[best] == UI:
                 continue  # 其实是窗口/网页/图标：检测器认错了
             if alias:
@@ -314,11 +432,12 @@ class Namer:
         for o in out:
             if o.get("named_by") == "siglip" and any(
                     k is not o and k["name"] == o["name"] and area(k) < area(o) and inside(k["bbox"], o["bbox"]) >= INSIDE for k in out):
-                if o["score"] >= min_score:
+                if o["score"] >= min_score and o["name"] in self.custom:
                     final.append({k: v for k, v in o.items() if k not in ("detector_name", "named_by", "name_score")} | {"name": o["detector_name"]})
                 continue
             final.append(o)
-        return sorted(final, key=lambda o: -o["score"])
+        final = [{k: v for k, v in o.items() if k != "also"} for o in final]
+        return merge(final) if self.top else sorted(final, key=lambda o: -o["score"])  # 改了名以后，几个框可能是同一样东西了
 
 
 def whole_window(o: dict, width: int, height: int) -> bool:
@@ -355,25 +474,32 @@ def summary(objects: list[dict]) -> str:
 
 
 class Detector:
-    """RF-DETR 的 ONNX 模型。detect(图片) -> 找到的东西（见 postprocess）。"""
+    """RF-DETR 或 D-FINE 的 ONNX 模型。detect(图片) -> 找到的东西（见 postprocess）。"""
 
     def __init__(self, model_dir: Path, device: str = "auto", threads: int = THREADS):
         config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
         self.names = {int(k): str(v) for k, v in (config.get("id2label") or {}).items()}
         pre = json.loads((model_dir / "preprocessor_config.json").read_text(encoding="utf-8"))
         self.size = int((pre.get("size") or {}).get("height") or 512)
-        self.session = open_session(model_dir / "model.onnx", device, threads, dims={"batch_size": 1, "height": self.size, "width": self.size}, check=lambda s: s.run(
+        self.normalize = config.get("model_type") != "d_fine"
+        data = None
+        if not self.normalize:
+            names = {k: DFINE_NAMES.get(v.lower(), v.lower()) for k, v in self.names.items()}
+            self.names = {k: v for k, v in names.items() if v != "none" and v not in WORN}
+            data = dfine_fix((model_dir / "model.onnx").read_bytes())
+        self.session = open_session(model_dir / "model.onnx", device, threads, dims={"batch_size": 1, "height": self.size, "width": self.size}, data=data, check=lambda s: s.run(
             None, {"pixel_values": np.zeros((1, 3, self.size, self.size), np.float32)}))
         self.device = self.session.get_providers()[0].replace("ExecutionProvider", "")
         self.outputs = [o.name for o in self.session.get_outputs()]
+        self.second = 0.0  # 见 postprocess
         self.lock = threading.Lock()  # 插件线程和 look_at 都会来；DirectML 的模型不能两个线程同时跑
 
     def detect(self, bgr: np.ndarray, min_score: float = MIN_SCORE, classes: set[str] | None = None,
                people: bool = False) -> list[dict]:
         with self.lock:
-            out = dict(zip(self.outputs, self.session.run(None, {"pixel_values": preprocess(bgr, self.size)})))
+            out = dict(zip(self.outputs, self.session.run(None, {"pixel_values": preprocess(bgr, self.size, self.normalize)})))
         h, w = bgr.shape[:2]
-        return postprocess(out["pred_boxes"][0], out["logits"][0], self.names, w, h, min_score, classes, people)
+        return postprocess(out["pred_boxes"][0], out["logits"][0], self.names, w, h, min_score, classes, people, self.second)
 
 
 def suspect_crop(bgr: np.ndarray, bbox: list[int]) -> np.ndarray:
@@ -565,18 +691,20 @@ class ObjectsPlugin:
     def __init__(self, options: dict, detector_factory=None, start_thread: bool = True, namer_factory=None,
                  log_dir: Path | None = None, post=None, full: bool = False):
         self.full = full  # 满载档：在显卡上看得更勤
-        self.model = str(options.get("model", "nano")).lower()
+        on_gpu = gpu.available() and options.get("device") != "cpu"
+        self.model = str(options.get("model") or ("dfine-l" if on_gpu else "nano")).lower()
         if self.model not in MODELS:
             raise ValueError(tr("builtin:objects 的 model 只能是 {m}，现在是 {v!r}", "model of builtin:objects must be one of {m}, not {v!r}",
                                 m=" / ".join(MODELS), v=self.model))
+        self.dfine = self.model.startswith("dfine")
         self.every = max(float(options.get("every_s", EVERY)), 0.05)
-        self.min_score = float(options.get("min_score", MIN_SCORE))
+        self.min_score = float(options.get("min_score", DFINE_SCORE if self.dfine else MIN_SCORE))
         self.tiles = max(int(options.get("tiles", TILES)), 1)
         self.confirm = max(int(options.get("confirm", CONFIRM)), 1)
         self.gone = self.confirm
         self.user_set = {k for k in ("every_s", "confirm") if k in options}  # 用户写了的，用上显卡时也不改
         self.min_change = float(options.get("min_change", MIN_CHANGE))
-        self.model_dir = Path(options.get("model_dir") or Path("models") / f"rfdetr-{self.model}")
+        self.model_dir = Path(options.get("model_dir") or Path("models") / MODELS[self.model][1])
         self.download = bool(options.get("download", True))
         self.device = str(options.get("device", "auto"))
         self.threads = int(options.get("threads", THREADS))
@@ -592,17 +720,20 @@ class ObjectsPlugin:
         self.names = parse_names(options["names"]) if options.get("names") else []
         self.replaces = parse_replaces(options.get("names"))
         self.recheck = bool(options.get("recheck", bool(self.names)))
-        self.auto_recheck = "recheck" not in options and not self.names and not full  # 日常档、模型在显卡上跑时，加载后自动打开
+        self.auto_recheck = "recheck" not in options and not self.names and (not full or self.dfine)  # 日常档（D-FINE 不分档）、模型在显卡上跑时，加载后自动打开
         self.name_score = float(options.get("name_score", NAME_SCORE))
         self.propose_score = float(options.get("propose_score", PROPOSE_SCORE))
         self.siglip_dir = Path(options.get("siglip_dir") or Path("models") / SIGLIP_NAME)
         self.namer_factory = namer_factory or (lambda det: Namer(
-            [n for n in det.names.values() if self.people_apps or n not in EXCLUDED], self.names, self.siglip_dir, self.device, self.threads,
-            replaces=self.replaces))
+            [n for n in dict.fromkeys(det.names.values()) if self.people_apps or n not in EXCLUDED], self.names, self.siglip_dir, self.device, self.threads,
+            replaces=self.replaces, top=DFINE_TOP if self.dfine else 0, words=WORDS if self.dfine and not self.classes else ()))
         self.namer = None
         self.tracker = ObjectTracker(self.confirm) if options.get("track", True) else None
         self.suspect = SuspectAsker(options["suspect"], log_dir, post, threaded=start_thread) if options.get("suspect") else None
         self.zoom = Zoomer() if options.get("zoom") else None
+        self.second = SecondLook(options["second_look"], post) if wanted(options) else None
+        self._second_thread: threading.Thread | None = None
+        self.raw: list[dict] = []  # 上次认出的，还没经过 second_look
         self.base: list[dict] = []  # 上次整张/分块看到的（不含放大后才认出的）
         self.start_thread = start_thread
         self.ctx = None
@@ -639,6 +770,9 @@ class ObjectsPlugin:
         if self.start_thread:  # 下载和加载模型可能要很久，放在自己的线程里，不卡 Glance 启动
             self._thread = threading.Thread(target=self._loop, name="objects", daemon=True)
             self._thread.start()
+            if self.second is not None:
+                self._second_thread = threading.Thread(target=self.second.run, args=(ctx.log, self._stop), name="objects-second-look", daemon=True)
+                self._second_thread.start()
 
     def on_event(self, event: dict) -> None:
         kind = event.get("type")
@@ -654,11 +788,17 @@ class ObjectsPlugin:
     def shutdown(self) -> None:
         self._stop.set()
         self._wake.set()
-        if self._thread is not None:
-            self._thread.join(5)
+        if self.second is not None:
+            self.second.wake()
+        for thread in (self._thread, self._second_thread):
+            if thread is not None:
+                thread.join(5)
         if self.ctx is not None and self.runs:
             self.ctx.log.info(tr("物体插件：看了 %d 次，平均每次 %.0f 毫秒", "Objects plugin: %d looks, %.0f ms each on average"),
                               self.runs, self.total_ms / self.runs)
+        if self.ctx is not None and self.second is not None and self.second.asked:
+            self.ctx.log.info(tr("再看一眼：问了 %d 次，%d 次说认错了", "Second look: asked %d times, %d times the name was wrong"),
+                              self.second.asked, self.second.dropped)
         if self.ctx is not None and self.suspect is not None and self.suspect.asked:
             self.ctx.log.info(tr("物体插件：可疑的小变化问了模型 %d 次，报告了 %d 次", "Objects plugin: asked the model about small changes %d times, reported %d"),
                               self.suspect.asked, self.suspect.told)
@@ -673,7 +813,7 @@ class ObjectsPlugin:
                                             "Objects plugin: model files %s missing in %s and download is off"),
                                          self.model_dir, ", ".join(missing))
                     return False
-                download(self.model_dir, MODEL_URL.format(m=self.model), log=self.ctx.log.info, files=MODEL_FILES)
+                download(self.model_dir, MODEL_URL.format(repo=MODELS[self.model][0]), log=self.ctx.log.info, files=MODEL_FILES)
             if (self.names or self.recheck) and any(not (self.siglip_dir / n).is_file() for n in SIGLIP_FILES):
                 if not self.download:
                     raise FileNotFoundError(tr("{d} 里缺少 SigLIP 模型文件", "SigLIP model files missing in {d}", d=self.siglip_dir))
@@ -683,15 +823,15 @@ class ObjectsPlugin:
             if self.auto_recheck and getattr(self.detector, "device", "CPU") != "CPU":
                 self._auto_recheck()
             elif self.names or self.recheck:
-                self.namer = self.namer_factory(self.detector)
+                self.namer = self._make_namer(self.detector)
             if self.full and getattr(self.detector, "device", "CPU") != "CPU":
                 self._use_gpu_pace()
         except Exception as e:  # 下载断了、文件坏了、缺库：插件不工作，Glance 照常运行
             self.ctx.log.warning(tr("物体插件用不了：%s", "Objects plugin unavailable: %s"), e)
             return False
-        self.ctx.log.info(tr("物体插件：模型已加载（RF-DETR %s%s，%s，%.1f 秒），只在本机处理",
-                             "Objects plugin: model loaded (RF-DETR %s%s, %s, %.1f s), processed on this computer only"),
-                          self.model, (tr(" + SigLIP 2，%d 个自定义名字", " + SigLIP 2, %d custom names") % len(self.names)) if self.namer else "",
+        self.ctx.log.info(tr("物体插件：模型已加载（%s%s，%s，%.1f 秒），只在本机处理",
+                             "Objects plugin: model loaded (%s%s, %s, %.1f s), processed on this computer only"),
+                          MODELS[self.model][1], (tr(" + SigLIP 2，%d 个自定义名字", " + SigLIP 2, %d custom names") % len(self.names)) if self.namer else "",
                           getattr(self.detector, "device", "?"), time.perf_counter() - started)
         return True
 
@@ -702,10 +842,22 @@ class ObjectsPlugin:
                 if not self.download:
                     return
                 download(self.siglip_dir, log=self.ctx.log.info)
-            self.namer = self.namer_factory(self.detector)
+            self.namer = self._make_namer(self.detector)
             self.recheck = True
         except Exception as e:
             self.ctx.log.warning(tr("物体插件：复查用不了，不复查继续认：%s", "Objects plugin: re-check unavailable, going on without it: %s"), e)
+
+    def _make_namer(self, detector):
+        namer = self.namer_factory(detector)
+        if self.dfine:
+            detector.second = SECOND_SCORE
+        return namer
+
+    def _look_score(self) -> float:
+        """有 SigLIP 复查时，把握到多少的框就拿去给它看。"""
+        if self.names:
+            return self.propose_score
+        return round(self.min_score - AGREED, 3) if self.dfine else self.min_score
 
     def _use_gpu_pace(self) -> None:
         """模型在显卡上跑：看得更勤。"""
@@ -772,11 +924,13 @@ class ObjectsPlugin:
             self.last_gray = gray
             started = time.perf_counter()
             if self.namer is not None:  # 先多框一些（names 时连把握低的也要），再让 SigLIP 起名、剔除
-                proposals = detect_tiled(self.detector, img, self.tiles, self.propose_score if self.names else self.min_score, self.classes, people)
-                self.base = self.namer.name(img, proposals, self.min_score, self.name_score)
+                proposals = detect_tiled(self.detector, img, self.tiles, self._look_score(), self.classes, people)
+                self.raw = self.namer.name(img, proposals, self.min_score, self.name_score)
             else:
-                self.base = detect_tiled(self.detector, img, self.tiles, self.min_score, self.classes, people)
-            self.base = [o for o in self.base if not whole_window(o, width, height)]
+                self.raw = detect_tiled(self.detector, img, self.tiles, self.min_score, self.classes, people)
+            self.base = self.raw = [o for o in self.raw if not whole_window(o, width, height)]
+        if self.second is not None:  # 画面没变也要过一遍：看图模型可能刚回答
+            self.base = self.second.filter(img, self.raw, crop)
         zoomed = self._zoom(img, gray, origin, people) if self.zoom is not None else []
         if still and not zoomed and (self.last is None or len(self.last[0]) == len(self.base[:MAX_OBJECTS])):
             # 画面没变，也没有放大后才认出的东西：不跑模型，结果和上次一样。新结果还在确认中时，这也算一次确认
@@ -796,7 +950,9 @@ class ObjectsPlugin:
         extra = {"people": True} if people else {}
         found = self.zoom.look(lambda part: self.detector.detect(part, self.min_score, self.classes, **extra),
                                img, gray, self.base, self._text_places(origin), self.ctx.now())
-        return self.namer.name(img, found, self.min_score, self.name_score) if self.namer is not None and found else found
+        if self.namer is not None and found:
+            found = self.namer.name(img, found, self.min_score, self.name_score)
+        return self.second.filter(img, found, crop) if self.second is not None and found else found
 
     def look_at(self, img: np.ndarray) -> tuple[list[dict], str]:
         """MCP 的 look_at 用：单独认一次这张裁图，不影响平时的跟踪和事件。返回 (找到的东西, 没去认的原因)，bbox 是裁图里的像素。"""
@@ -809,8 +965,7 @@ class ObjectsPlugin:
             return [], "builtin:objects is set to look only at other apps"
         people = app in self.people_apps
         tiles = self.tiles if max(img.shape[:2]) > LOOK_TILES else 1
-        found = detect_tiled(detector, img, tiles, self.propose_score if namer is not None and self.names else self.min_score,
-                             self.classes, people)
+        found = detect_tiled(detector, img, tiles, self._look_score() if namer is not None else self.min_score, self.classes, people)
         if namer is not None:
             found = namer.name(img, found, self.min_score, self.name_score)
         return found[:MAX_OBJECTS], ""
@@ -829,7 +984,7 @@ class ObjectsPlugin:
     def _forget(self) -> None:
         self.levels, self.flips, self.last_thumb, self.last, self.last_names = {}, {}, None, None, None
         self.last_gray = self.pan_from = None
-        self.base = []
+        self.base = self.raw = []
         self.held, self.held_set, self.told_at = [], False, float("-inf")
         self.named_at, self.new_kind = {}, False
         if self.zoom is not None:
@@ -892,7 +1047,7 @@ class ObjectsPlugin:
             number = ids.get(tuple(o["bbox"]))
             out.append({**o, "bbox": _move(o["bbox"], origin), **({"id": number} if number else {})})
         fields = {"objects": out, "names": seen, "previous": previous or None, "app": app,
-                  "model": f"rfdetr-{self.model}", "latency_ms": ms, "text": text}
+                  "model": MODELS[self.model][1], "latency_ms": ms, "text": text}
         if changes:
             fields["changes"] = [{**c, "bbox": _move(c["bbox"], origin)} for c in changes]
         if screen:
@@ -979,13 +1134,13 @@ def object_test(argv: list[str]) -> int:
         print(e)
         return 1
     if any(not (plugin.model_dir / n).is_file() for n in MODEL_FILES):
-        download(plugin.model_dir, MODEL_URL.format(m=plugin.model), log=print, files=MODEL_FILES)
+        download(plugin.model_dir, MODEL_URL.format(repo=MODELS[plugin.model][0]), log=print, files=MODEL_FILES)
     detector = plugin.factory()
     namer = None
     if plugin.names or plugin.recheck:
         if any(not (plugin.siglip_dir / n).is_file() for n in SIGLIP_FILES):
             download(plugin.siglip_dir, log=print)
-        namer = plugin.namer_factory(detector)
+        namer = plugin._make_namer(detector)
     print(tr("设备：{d}", "Device: {d}", d=detector.device) + (tr("，SigLIP 起名/复查：开", ", SigLIP naming/recheck: on") if namer else ""))
     for path in args.images:
         img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)  # 支持中文路径
@@ -995,7 +1150,7 @@ def object_test(argv: list[str]) -> int:
         detector.detect(img)  # 第一次跑会慢一些，不算
         started = time.perf_counter()
         if namer is not None:
-            proposals = detect_tiled(detector, img, plugin.tiles, plugin.propose_score if plugin.names else plugin.min_score, plugin.classes, args.people)
+            proposals = detect_tiled(detector, img, plugin.tiles, plugin._look_score(), plugin.classes, args.people)
             objects = namer.name(img, proposals, plugin.min_score, plugin.name_score)
             dropped = [o for o in proposals if o["score"] >= plugin.min_score and
                        not any(k["bbox"] == o["bbox"] for k in objects)]

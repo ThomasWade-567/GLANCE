@@ -64,9 +64,11 @@ import numpy as np
 
 from . import __version__
 from .i18n import tr
+from .mask import HIDDEN
 from .memory import LIMIT, LIMIT_MAX
 from .track import change_english
-from .state import SURE, StateWatch, object_text, source_tag, state_line
+from .trend import english as trend_english
+from .state import SURE, SWITCH_ROLES, StateWatch, object_text, source_tag, state_line
 from .watch import MAX_ACTIVE, MINUTES, MINUTES_MAX, TICK_S, Watcher
 from .windows import UWP_FRAME
 
@@ -81,7 +83,7 @@ SKIP = {"stats", "frame_change"}  # recent_events 默认不要的事件
 CHANNEL = "notifications/claude/channel"
 PUSH_POLL_S = 25.0  # glance mcp 每次最多等这么久的新推送
 PUSH_RETRY_S = 5.0  # Glance 没开时隔多久再试
-WATCH = ("lifecycle", "focus", "window", "text", "uia", "icon", "rule", "label", "object", "motion", "scene", "model", "digest", "frame_change")
+WATCH = ("lifecycle", "focus", "window", "text", "uia", "icon", "rule", "label", "object", "motion", "trend", "scene", "model", "digest", "frame_change")
 WAIT_MAX = 60.0  # wait_for 最多等这么多秒
 WAIT_DEFAULT = 10.0
 LEFT_S = 10.0  # 助手这么久没说话、也没在等推送，就算断开了（重连的间隔是 PUSH_RETRY_S）
@@ -97,13 +99,16 @@ BACK_SHOTS = 6  # look_back 一次最多给这么多张
 BACK_SHEET = 1536  # 几张排成的一张图宽这么多像素
 BACK_BAR = 26  # 每张上面写时间的一条有多高
 LOOK_SCALE = 4.0  # 最多放大这么多倍，再大也不会更清楚
-CHANGE_TYPES = {"text", "uia", "focus", "window", "icon", "rule", "label", "object", "motion", "scene", "frame_change"}  # 「任何变化」
+CHANGE_TYPES = {"text", "uia", "focus", "window", "icon", "rule", "label", "object", "motion", "trend", "scene", "frame_change"}  # 「任何变化」
 
 # 给 AI 的说明：每条信息后面括号里是来源和把握（v0.5，见 state.source_tag）
 TAGS = ("Tags after each item say where it came from: no tag = Windows itself (app, window title; exact); "
         "(uia) = Windows UI Automation (exact control text/state); (ocr) = read from pixels, (ocr 72%) = unsure, check before "
         "relying on it; (guess) / (model guess) = a model's guess, may be wrong; (estimate) = estimated from the picture "
-        "(view turns, walking). \u25cf\u25cf\u25cf\u25cf\u25cf\u25cf = a code, password or key hidden by GLANCE; pictures are not masked.")
+        "(view turns, walking, bars). \u25cf\u25cf\u25cf\u25cf\u25cf\u25cf = a code, password or key hidden by GLANCE (privacy mode); pictures are not masked.")
+
+HIDDEN_NOTE = (f"GLANCE is in privacy mode and hides something on this screen ({HIDDEN}): it can't tell if that is what you are looking for. "
+               "Don't conclude that it is not there")
 
 TOOLS = [
     {"name": "screen_now",
@@ -121,7 +126,7 @@ TOOLS = [
          "contains": {"type": "string", "description": "Only return lines containing this text (case-insensitive)"},
          "whole_screen": {"type": "boolean", "description": "Read the whole screen of the foreground window instead of just the window"}}}},
     {"name": "recent_events",
-     "description": "Events GLANCE saw in the last N seconds (text changes, window switches, scenes, labels, view turns and walking, rules, model answers), "
+     "description": "Events GLANCE saw in the last N seconds (text changes, window switches, scenes, labels, view turns and walking, a number or bar rising / falling / dropping fast, rules, model answers), "
                     "one line each, oldest first. " + TAGS,
      "inputSchema": {"type": "object", "properties": {
          "seconds": {"type": "number", "description": "How far back, default 60, at most 300"},
@@ -259,6 +264,11 @@ def _center_in(bbox, rect) -> bool:
     return rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
 
 
+def _maybe_hidden(text: str) -> bool:
+    """这段字会不会是隐私模式遮掉的那种：带数字，或者一整串 8 个字以上、不带空格的英文。"""
+    return any(ch.isdigit() for ch in text) or len(text) >= 8 and text.isascii() and not any(ch.isspace() for ch in text)
+
+
 def clock(ts: float) -> str:
     return f"{datetime.fromtimestamp(ts):%H:%M:%S}"
 
@@ -280,6 +290,8 @@ def event_line(e: dict) -> str:
         text = "objects: " + (", ".join(object_text(o) for o in e.get("objects") or []) or "none recognized any more")
         if e.get("changes"):
             text += " | " + "; ".join(change_english(c) for c in e["changes"])
+    elif kind == "trend":
+        text = trend_english(e)
     elif kind == "model" and e.get("question"):
         text = f"Q: {e['question']} A: {text}"
     if e.get("tag"):
@@ -650,7 +662,7 @@ class McpPlugin:
         if self.label:
             out.append(f"screen label (guess): {self.label.get('name')} ({round(float(self.label.get('score') or 0) * 100)}%, "
                        f"since {clock(self.label.get('ts', now))})")
-        events = [e for kind in ("focus", "text", "rule", "icon", "model", "digest", "label", "motion", "object")
+        events = [e for kind in ("focus", "text", "rule", "icon", "model", "digest", "label", "motion", "trend", "object")
                   for e in ctx.recent(kind, NOW_SECONDS) if e.get("priority") != "low"]
         # 只要前台程序的（v0.5）：别的程序的字常占一大半，AI 用不上。切换窗口的 focus 都留着
         mine = [e for e in events if e.get("type") == "focus" or not app or not e.get("app")
@@ -720,6 +732,7 @@ class McpPlugin:
         if got is None:
             return "no frame yet (GLANCE is starting, or nothing is being captured)"
         lines, (ox, oy), where, ms = got
+        hidden = _maybe_hidden(contains) and any(HIDDEN in ln.text for ln in lines)
         if contains:
             lines = [ln for ln in lines if contains.lower() in ln.text.lower()]
         out = [f"{where}, {len(lines)} lines, OCR {ms:.0f} ms (text read from pixels; (NN%) after a line = unsure). "
@@ -731,6 +744,8 @@ class McpPlugin:
             out.append(f"... {len(lines) - MAX_LINES} more lines")
         if contains:
             out += self._uia_matches(contains)
+            if hidden and len(out) == 1:
+                out.append(HIDDEN_NOTE)
         return "\n".join(out)
 
     def _uia_matches(self, contains: str) -> list[str]:
@@ -771,6 +786,11 @@ class McpPlugin:
                 # 位置框挪了 1～13 像素，旁边「开/关」字宽不同）
                 del latest[k]
             latest[key] = e
+        shown = self.ctx.recent("controls", 300)
+        if shown:  # 最后一次读的时候已经不在屏幕上的开关不算（换了一页、关掉了 UIA）
+            names = {c["name"] for c in shown[-1]["controls"]} if not app or (shown[-1].get("app") or "").lower() == app else set()
+            latest = {k: e for k, e in latest.items()
+                      if k[0] not in SWITCH_ROLES or e.get("name") in names or e.get("ts", 0) > shown[-1].get("ts", 0)}
         return latest
 
     def verify(self, text: str, gone: bool = False, state: str = "") -> str:
@@ -816,8 +836,10 @@ class McpPlugin:
                         unsure.append(f"{pos} (ocr {round(ln.score * 100)}%)")
                     else:
                         sure.append(f"{pos} (ocr)")
+        # 遮住的只会是带数字的，或者一整串不带空格的英文（密码）；普通的一句话照常回答有没有
+        hidden = not want and _maybe_hidden(needle) and HIDDEN in " ".join([title, *(ln.text for ln in (got[0] if got else []))])
         if gone:
-            answer = "no (still there)" if sure else "unsure (maybe still there)" if unsure else "yes (not found)"
+            answer = "no (still there)" if sure else "unsure (maybe still there)" if unsure else "unsure (not found)" if hidden else "yes (not found)"
         elif sure:
             answer = "yes"
         elif wrong:
@@ -825,17 +847,19 @@ class McpPlugin:
         elif unsure:
             answer = "unsure (only read with low confidence)"
         else:
-            answer = "no (not found)"
+            answer = "unsure (not found)" if hidden else "no (not found)"
         what = f"'{text.strip()}'" + (f" [{state.strip()}]" if want else "") + (" is gone" if gone else "")
         out = [f"{what}: {answer}"]
         out += sure + wrong + unsure
+        if hidden and not sure and not unsure:
+            out.append(HIDDEN_NOTE)
         out.append(f"checked at {clock(now)}: window title, {len(self._latest_uia())} UI controls of the foreground app, {checked}")
         return "\n".join(out)
 
     def recent_events(self, seconds: float = 60, types=None) -> str:
         seconds = min(max(seconds, 1), 300)
         wanted = [str(t) for t in types] if isinstance(types, list) and types else None
-        kinds = wanted or ["state", "watch", "focus", "window", "text", "uia", "icon", "rule", "label", "object", "motion", "scene", "model", "digest", "lifecycle"]
+        kinds = wanted or ["state", "watch", "focus", "window", "text", "uia", "icon", "rule", "label", "object", "motion", "trend", "scene", "model", "digest", "lifecycle"]
         events = [e for k in kinds if k not in SKIP or wanted for e in self.ctx.recent(k, seconds)]
         events.sort(key=lambda e: e.get("ts", 0))
         out = [f"{len(events)} events in the last {seconds:g} s"

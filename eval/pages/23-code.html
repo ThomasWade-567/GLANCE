@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>考题二十三</title>
+<link rel="stylesheet" href="common.css">
+<script src="common.js"></script>
+<style>
+  body { background: #1e1e1e; color: #d4d4d4; font-size: 1.9rem; }
+  pre { margin: 0; font: 1.9rem/1.6 Consolas, "Cascadia Mono", "DejaVu Sans Mono", "Microsoft YaHei", monospace; }
+  #tab { background: #252526; padding: .8rem 3rem; height: 5rem; }
+  #code { padding: 2rem 3rem; height: 52rem; }
+  #term { border-top: .2rem solid #444; padding: 1.5rem 3rem; height: 43rem; background: #181818; }
+  .hit { background: #373d29; }
+  .red { color: #f48771; } .green { color: #89d185; }
+</style>
+<div id="tab">basket.py</div>
+<pre id="code">def total(prices, discount):
+    """把所有价格加起来，再打折"""
+    result = 0
+    for price in prices:
+        result += price
+<span id="fix">    return result - discount</span>
+
+
+def test_total():
+    assert total([10, 20, 30], 0.5) == 30
+</pre>
+<pre id="term"><span id="out">&gt; </span></pre>
+<script>
+  const type = (t, s) => [...s].forEach((c, i) => at(t + i * 0.08, () => { $("out").append(c); }));
+  const print = (t, s, cls = "") => at(t, () => { const e = document.createElement("span"); e.className = cls; e.textContent = s; $("out").append(e); });
+  const clear = t => at(t, () => say("out", "> "));
+  type(6, "python -m pytest basket.py");
+  print(9, "\ncollected 1 item\n");
+  print(11, "basket.py F\n\nE   AssertionError: assert 59.5 == 30\n\n1 failed in 0.04s\n> ", "red");
+  clear(21);
+  at(25, () => { $("fix").classList.add("hit"); say("fix", "    return result * discount"); });
+  type(29, "python app.py");
+  print(32, "\nModuleNotFoundError: No module named 'colorama'", "red");
+  clear(33.5);
+  type(40, "python -m pytest basket.py");
+  print(43, "\ncollected 1 item\n");
+  print(45, "basket.py .\n\n1 passed in 0.02s\n> ", "green");
+</script>
+<script type="application/json" id="answers">
+{
+  "text": [
+    {"from": 0, "to": 25, "has": ["basket.py", "def total(prices, discount):", "把所有价格加起来，再打折", "for price in prices:", "result += price", "return result - discount", "def test_total():", "assert total([10, 20, 30], 0.5) == 30"]},
+    {"from": 11, "to": 21, "has": ["python -m pytest basket.py", "AssertionError: assert 59.5 == 30", "1 failed in 0.04s"]},
+    {"from": 25, "to": 60, "has": ["return result * discount"]},
+    {"from": 32, "to": 33.5, "has": ["ModuleNotFoundError: No module named 'colorama'"]},
+    {"from": 45, "to": 60, "has": ["1 passed in 0.02s"]}
+  ],
+  "objects": [{"from": 0, "to": 60, "has": []}],
+  "happened": [
+    {"at": 11, "what": "测试没通过"},
+    {"at": 25, "what": "把减号改成乘号"},
+    {"at": 32, "what": "闪过一个报错，只停 1.5 秒：缺少 colorama"},
+    {"at": 45, "what": "测试通过了"}
+  ]
+}
+</script>

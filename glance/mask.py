@@ -1,6 +1,10 @@
 """遮挡屏幕文字里的验证码、密码、密钥、银行卡号和证件号（v0.6.5）：换成 HIDDEN，再写日志、给插件、给 AI。
 
-只管文字，不管图片。一直开着，没有开关。认四类：
+只管文字，不管图片。人在界面上选（配置最外层的 "text_mode"，v0.7）：
+- "privacy" 隐私模式：遮。拿不准的半行字也不报，所以会少读一些。没选过、写错了，都按这个；
+- "full" 完整模式：什么都不遮，日志和长期记忆里也不遮；不再因为像验证码就不报。
+
+认四类：
 1. 密钥：自己就有特征（sk-…、ghp_…、AKIA…、JWT、网址里的 用户名:密码@），或者一长串随机的字母数字；
 2. 「密码：…」「API_KEY=…」这类名字后面的值；
 3. 「验证码」「verification code」这类词附近的 4～8 位数字或字母数字；常见网站、应用的名字旁边单独的 6 位数字
@@ -10,14 +14,35 @@
 说明和值常常不在同一行（邮件里的验证码单独占一行），所以同一次读到的几行要一起看：mask_boxes。
 同一屏会读很多次（OCR、UIA、只读变了的一小块），有的那次没读到「验证码」这几个字：认出过的验证码记 KEEP_S 秒，
 这段时间里再出现就直接遮（hide_known）。只记在内存里。
+验证码换成新的时，只重读变了的那一小块，新码旁边没有说明：这样的半行字不报（Places）。
 只靠一串字猜，会漏也会多挡：旁边没有说明的 6 位数字认不出来（身份验证器里，名字不在 _SERVICE 里的）；40 位以上的纯小写十六进制
 （git 提交号和有些密钥长得一样）不单独当成密钥，前面写了 token= 之类才挡。
 """
 
 import re
+import threading
 import time
 
 HIDDEN = "●●●●●●"  # 不含字母数字：再遮一次不会变，长度也不透露原来有几位
+
+FULL, PRIVACY = "full", "privacy"
+_masking = True
+
+
+def text_mode(config: dict) -> str | None:
+    """人选的模式；还没选过、写错了是 None（照样遮）。"""
+    mode = config.get("text_mode")
+    return mode if mode in (FULL, PRIVACY) else None
+
+
+def setup(config: dict) -> None:
+    global _masking
+    _masking = text_mode(config) != FULL
+
+
+def masking() -> bool:
+    """现在遮不遮。"""
+    return _masking
 
 # 1. 有特征的密钥。最短长度放得低：太长的字会被截断（uia.MAX_TEXT），剩下的半截也要挡
 _KEY = re.compile(
@@ -85,6 +110,11 @@ _NUMBER_WORD = (r"(?:(?:银行|信用|储蓄|借记)?卡号|(?:银行|收款|付
 _NUMBER_VALUE = r"(?=(?:[ -]?[A-Z]){0,4}(?:[ -]?\d){3})[A-Z0-9](?:[ -]?[A-Z0-9]){2,33}(?![A-Za-z0-9])"  # 至少 3 位数字（CVV）
 _NUMBER = re.compile(rf"{_NUMBER_WORD}\s*(?:[:：=#]|是|为|\bis\b)?\s*(?-i:({_NUMBER_VALUE}))", re.I)
 
+# 数字后面跟着这些单位时会报（figures.py）；说明附近的照样当成验证码：可能是旁边的小图标被读成了「个」
+UNIT = (r"(?:[°º˚]\s*[CF]?|[℃℉]|[辆个件人次台张页条斤克吨米升岁天年月层楼间套份本只头棵朵瓶杯箱包袋盒双对把块支枝座艘架匹名位家道题句字章集期届折倍万亿度]"
+        r"|(?:kg|mg|km|cm|mm|ml|[gmL]|[KMGT]B|kW|[Kk]?Hz|px)(?![A-Za-z0-9]))")
+_TAIL_UNIT = re.compile(rf"(?<=\d)\s*{UNIT}\W*$")
+
 # 说明和值不在一行时：整行只有一个值，上面或左边不远处有说明
 _CODE_LINE = re.compile(rf"\W*(?:{_CODE.pattern})\W*")
 _NAME_LINE = re.compile(rf"\W*(?:[\w-]+ ){{0,3}}[\w-]*(?:{_PASSWORD_WORD}|{_SECRET_WORD})\W*", re.I)
@@ -99,6 +129,9 @@ CLOSE = 1.5  # 6 位数字和别的字混在一行，说明在上一行或下一
 _SIX = re.compile(r"(?<![A-Za-z0-9.,/:-])(?:\d{6}|\d{3} \d{3})(?![A-Za-z0-9]|[.,/:-]\d)")
 SAME = 5  # 认出来的验证码至少这么长，才把别处一样的也遮掉（短的容易撞上年份）
 KEEP_S = 120.0  # 认出来的验证码记多久
+KEEP_PLACES = 200  # 最多记这么多个遮过字的地方
+_MIXED = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{4,}")
+_LETTERS_ONLY = re.compile(r"(?<![A-Za-z0-9])[A-Z]{5,8}(?![A-Za-z0-9])")
 ABOVE = 1.5  # 验证码在说明上面（「请把上面的数字填进验证码框」）
 BESIDE = 15.0  # 值在说明右边：表单里说明和输入框常隔得远（测试电脑上隔了 7 倍）
 
@@ -200,7 +233,7 @@ def _remember(codes) -> None:
 
 def hide_known(text: str) -> str:
     """最近认出过的验证码，这次旁边没有说明也遮掉。"""
-    if not _known:
+    if not _known or not _masking:
         return text
     now = time.monotonic()
     for c, until in list(_known.items()):  # 几个线程都会用：先复制一份
@@ -216,7 +249,11 @@ def _hide(text: str, spans: list[tuple[int, int]]) -> str:
 
 
 def mask(text: str, found: set[str] | None = None) -> str:
-    """一段文字里的验证码、密码和密钥换成 HIDDEN，别的原样。found：认出来的验证码加进去。"""
+    """一段文字里的验证码、密码和密钥换成 HIDDEN，别的原样；完整模式下什么都不动。found：认出来的验证码加进去。"""
+    return _mask(text, found) if _masking else text
+
+
+def _mask(text: str, found: set[str] | None = None) -> str:
     if len(text) < 4:
         return text
     out, end = [], 0
@@ -294,22 +331,23 @@ def mask_boxes(items: list[tuple[str, tuple[int, int, int, int]]], found: set[st
     numbers = [box for _, text, box in lines if _NUMBER_NAME.fullmatch(text)]
     column: list[tuple] = []  # 表格里「CVV」下面一格接一格的值：和上一格左边对齐、位数一样，就算同一列
     for _, text, box in sorted(lines, key=lambda n: n[2][1]) if numbers else ():
-        if _NUMBER_LINE.fullmatch(text) and (
+        if _NUMBER_LINE.fullmatch(_TAIL_UNIT.sub("", text)) and (
                 any(_follows(n, box, below=LABEL) for n in numbers)
                 or any(size == len(text) and abs(c[0] - box[0]) <= box[3] - box[1] and c[1] < box[1] and _follows(c, box) for c, size in column)):
             column.append((box, len(text)))
     values = {box for box, _ in column}
     found = set() if found is None else found
     for row, text, box in lines:
+        bare = _TAIL_UNIT.sub("", text)
         spans = _spans(text)
         if codes and any(_follows(c, box, CLOSE, CLOSE) for c in codes):
             spans = _join(spans + [m.span() for m in _SIX.finditer(text)])
         found.update(text[s:e] for s, e in spans)
-        if (codes and _CODE_LINE.fullmatch(text) and any(_follows(c, box, ABOVE) for c in codes)
+        if (codes and _CODE_LINE.fullmatch(bare) and any(_follows(c, box, ABOVE) for c in codes)
                 or accounts and _SIX_LINE.fullmatch(text) and any(_follows(a, box) for a in accounts)
                 or codes and _LETTERS_LINE.fullmatch(text)
                 and any(_follows(c, box) and box[3] - box[1] >= BIG * (c[3] - c[1]) for c in codes)
-                or box in values and _NUMBER_LINE.fullmatch(text)
+                or box in values and _NUMBER_LINE.fullmatch(bare)
                 or names and _VALUE_LINE.fullmatch(text) and any(_follows(n, box) for n in names)
                 or titles and _VALUE_LINE.fullmatch(text) and any(_follows(n, box) and box[0] >= n[0] - (n[3] - n[1]) for n in titles)):
             found.add(text.strip())
@@ -322,7 +360,7 @@ def mask_boxes(items: list[tuple[str, tuple[int, int, int, int]]], found: set[st
                 if out[i] == items[i][0]:
                     out[i] = _hide(out[i], [(max(s, start) - start, min(e, end) - start) for s, e in spans if s < end and e > start])
                 start = end + 1
-    return [mask(_hide_same(text, found)) for text in out]
+    return [_mask(_hide_same(text, found)) for text in out]
 
 
 def _mask_read(items: list) -> list[str]:
@@ -334,7 +372,11 @@ def _mask_read(items: list) -> list[str]:
 
 
 def mask_lines(lines: list) -> list:
-    """OCR 读到的几行（layout.Line）。直接改 text。"""
+    """OCR 读到的几行（layout.Line）。直接改 text；完整模式下不改，只记下哪几行里有验证码这些（Line.secret）。"""
+    if not _masking:
+        for line, text in zip(lines, mask_boxes([(n.text, (n.left, n.top, n.right, n.bottom)) for n in lines])):
+            line.secret = text != line.text
+        return lines
     for line, text in zip(lines, _mask_read([(n.text, (n.left, n.top, n.right, n.bottom)) for n in lines])):
         line.text = text
     return lines
@@ -342,6 +384,8 @@ def mask_lines(lines: list) -> list:
 
 def mask_nodes(nodes: list) -> list:
     """UIA 读到的控件（uia.Node）。直接改 name 和 value。输入框的名字就是说明（「验证码」），值单独一格。"""
+    if not _masking:
+        return nodes
     masked = _mask_read([(n.name, n.rect) for n in nodes] + [(n.value or "", n.rect) for n in nodes])
     for n, name, value in zip(nodes, masked, masked[len(nodes):]):
         if n.value:
@@ -354,8 +398,56 @@ def mask_nodes(nodes: list) -> list:
     return nodes
 
 
+def code_alone(text: str) -> bool:
+    """整行只有一串像验证码的字。"""
+    return bool(_CODE_LINE.fullmatch(text) or _LETTERS_LINE.fullmatch(text))
+
+
+def same_row(a, b) -> bool:
+    """两个框 (左, 上, 右, 下) 是不是同一行、左右有重叠。上下两行的框常会碰到一点，所以看中心。"""
+    ay, by = (a[1] + a[3]) / 2, (b[1] + b[3]) / 2
+    return a[0] < b[2] and b[0] < a[2] and (a[1] <= by < a[3] or b[1] <= ay < b[3])
+
+
+def _shared(a, b) -> float:
+    """b 盖住了 a 的多少（0~1）。"""
+    w, h = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+    return max(w, 0) * max(h, 0) / max((a[2] - a[0]) * (a[3] - a[1]), 1)
+
+
+class Places:
+    """遮过字的地方。验证码换成新的时，只有变了的那一小块会重新读，常常读不到旁边的「验证码」三个字，也就认不出来。
+    所以一小块里读到的、像验证码的半行字，和遮过的地方又出现的数字，都不能报（risky）。坐标是虚拟桌面坐标。"""
+
+    def __init__(self):
+        self._boxes: list[tuple] = []
+        self._lock = threading.Lock()
+
+    def note(self, text: str, box) -> None:
+        """这个地方现在是这行字（遮好的）。"""
+        with self._lock:
+            # 盖住了原来的大半才算换掉：两行拼成一段的，只有说明那一行重读了，验证码那一行还在
+            self._boxes = [b for b in self._boxes if not (same_row(b, box) and _shared(b, box) >= 0.5)][-KEEP_PLACES:]
+            if HIDDEN in text:
+                self._boxes.append(box)
+
+    def risky(self, text: str, box, cut: bool, small: bool) -> bool:
+        """cut：这行字被变化区域的左右边切断了；small：变化区域只有一两行高，说明多半不在里面。"""
+        if not _masking:
+            return False
+        digits = sum(ch.isdigit() for ch in text) >= 3 or _MIXED.search(text) is not None
+        if cut and digits:
+            return True
+        if not small or not (digits or _LETTERS_ONLY.search(text)):
+            return False
+        with self._lock:
+            return any(same_row(b, box) for b in self._boxes)
+
+
 def mask_event(value):
     """事件（dict）里所有的文字，包括嵌套的。返回新的，不改原来的。"""
+    if not _masking:
+        return value
     if isinstance(value, str):
         found: set[str] = set()
         text = mask(value, found)

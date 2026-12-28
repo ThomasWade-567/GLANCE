@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<!-- 视频放在 eval/videos/（不进仓库），来自 Wikimedia Commons：
+  Caminandes 3 - Llamigos - Blender Animated Short.webm，作者 Blender（导演 Pablo Vazquez），CC BY 3.0，
+  https://commons.wikimedia.org/wiki/File:Caminandes_3_-_Llamigos_-_Blender_Animated_Short.webm
+  只截取了第 8 到 53 秒，避开片头片尾的字，没有改画面。 -->
+<meta charset="utf-8">
+<title>考题二十八</title>
+<link rel="stylesheet" href="common.css">
+<script src="common.js"></script>
+<body>
+<script>
+  playlist([["Caminandes 3 - Llamigos - Blender Animated Short.webm", 8, 45]]);
+</script>
+<script type="application/json" id="answers">
+{
+  "objects": [
+    {"from": 0, "to": 14, "has": ["llama"], "maybe": ["alpaca", "deer", "giraffe", "camel", "penguin", "bird", "fence", "plant", "flower", "mountain"]},
+    {"from": 14, "to": 17.5, "has": ["llama", "penguin"], "maybe": ["alpaca", "deer", "giraffe", "camel", "bird", "owl", "fence", "stone", "leaf"]},
+    {"from": 17.5, "to": 23, "has": ["llama"], "maybe": ["alpaca", "deer", "giraffe", "camel", "fence", "stone", "leaf"]},
+    {"from": 25, "to": 26, "has": ["train"]},
+    {"from": 26, "to": 29, "has": ["llama"], "maybe": ["alpaca", "deer", "giraffe", "camel", "fence"]},
+    {"from": 30, "to": 32, "has": ["penguin", "train"], "maybe": ["bird", "owl", "railroad track"]},
+    {"from": 32, "to": 45, "has": ["llama"], "maybe": ["alpaca", "deer", "giraffe", "camel", "train", "penguin", "bird", "owl", "railroad track", "ball", "stone"]}
+  ],
+  "things": [
+    {"from": 0, "to": 23, "what": "3D 动画：雪地冰面上的羊驼，想吃浆果"},
+    {"from": 23, "to": 36, "what": "企鹅坐在铁轨上吃浆果，蒸汽火车开过来"},
+    {"from": 36, "to": 45, "what": "羊驼用舌头顶着一颗浆果"}
+  ],
+  "happened": [
+    {"at": 8, "what": "一群企鹅从冰上滑过来，撞到羊驼"},
+    {"at": 9, "what": "羊驼摔倒趴在冰上"},
+    {"at": 17, "what": "小企鹅拿着浆果跑掉"},
+    {"at": 25, "what": "蒸汽火车开过来"},
+    {"at": 36, "what": "羊驼在火车前面扑过铁轨"}
+  ]
+}
+</script>

@@ -99,6 +99,8 @@ class TextEvent(Event):
     confidence: float | None = None  # OCR 置信度 0~1；没有就不输出
     tag: str | None = None  # 内容标签，如 "字幕"（v0.6.5，见 tags.py）；没有或拿不准就不输出
     delay: float | None = None  # 从截到这个地方的新画面，到报出这行字，过了几秒（v0.6.5）
+    secret: ClassVar[bool] = False  # 完整模式：这行是验证码、卡号这些，只有数字也要报。只在程序里用，不写进事件
+    cut: ClassVar[tuple] = (False, False)  # 左边、右边是不是被变化区域切断了。也只在程序里用
 
 
 @dataclass(kw_only=True)
@@ -215,6 +217,18 @@ class SceneEvent(Event):
 
 
 @dataclass(kw_only=True)
+class ControlsEvent(Event):
+    """前台窗口里现在看得见的开关、勾选框、单选框（v0.7，配置 "uia" 开了才有）。和上次不一样才发；一个都没有了发空的。
+
+    uia 事件只报新出现和变了的控件，不报不见了的：离开那一页以后，靠它知道哪些开关已经不在屏幕上。"""
+
+    type: ClassVar[str] = "controls"
+    default_source: ClassVar[str] = "core:uia"
+    app: str  # 窗口的程序名
+    controls: list[dict]  # [{"name": 名字, "state": 状态}]，状态和 uia 事件一样
+
+
+@dataclass(kw_only=True)
 class LabelEvent(Event):
     """画面的标签换了（builtin:labels 发出，v0.5）。标签是配置里写的，由本地小模型（SigLIP 2）选出最像的一个。"""
 
@@ -234,7 +248,7 @@ class LabelEvent(Event):
 
 @dataclass(kw_only=True)
 class ObjectEvent(Event):
-    """看到的东西变了（builtin:objects 发出，v0.5）。本地物体检测模型（RF-DETR，COCO 80 类，默认不看人）找出的东西，是模型猜的。"""
+    """看到的东西变了（builtin:objects 发出，v0.5）。本地物体检测模型（D-FINE 或 RF-DETR，默认不看人）找出的东西，是模型猜的。"""
 
     type: ClassVar[str] = "object"
     default_source: ClassVar[str] = "builtin:objects"
@@ -264,6 +278,30 @@ class MotionEvent(Event):
     direction: str | None = None  # move_start / move_stop：forward 或 backward
     duration_s: float = 0.0  # turn：转了多久；move_stop：走了多久
     text: str  # 如「视角向左转约 40°」「开始往前走」「停下了（往前走了约 3 秒）」
+
+
+@dataclass(kw_only=True)
+class TrendEvent(Event):
+    """同一个地方的数字或进度条一直在升、在降，或者掉得很快（v0.7，见 trend.py）。"""
+
+    type: ClassVar[str] = "trend"
+    default_source: ClassVar[str] = "core:ocr-trend"  # 进度条是 "core:bars"
+    what: str  # number / bar
+    change: str  # rise / fall / drop（掉得很快）
+    start: float  # 从多少；进度条是填满的百分比
+    end: float  # 到多少（发事件时）
+    seconds: float  # 用了几秒
+    label: str | None = None  # 数字同一行或紧挨着的字，如 "km/h"；没有就不输出
+    bbox: list[int]
+    screen: int
+    region: str  # 九宫格标签
+    app: str = ""
+    text: str | None = None  # 不填自动生成，如「右下的数字（旁边写着「km/h」）在升：43 → 120，用了 3.0 秒」
+
+    def describe(self) -> str:
+        from .trend import sentence
+
+        return sentence(asdict(self), region_label(self.region))
 
 
 @dataclass(kw_only=True)
@@ -358,7 +396,7 @@ class Emitter:
     """把事件交给事件层（eventlayer.py），再编上序号，转成 dict 交给输出（sink）。
 
     可以传 Event 对象，也可以传已经是 dict 的事件（插件用 ctx.emit 发的就是 dict）。
-    所有事件都从这里过，所以验证码、密钥也在这里遮（见 mask.py）：日志、插件、AI 拿到的都是遮过的。
+    所有事件都从这里过，所以验证码、密钥也在这里遮（见 mask.py）：隐私模式下，日志、插件、AI 拿到的都是遮过的。
     序号在事件层之后才编：被去重、防抖拦下的事件不占序号。
 
     截屏、识别等好几个线程都会发事件。这里加锁，保证序号不重复，

@@ -36,6 +36,12 @@ class TextOutput:
         self.console = console
         self.screens: dict[int, str] = {}  # 屏幕编号 -> 描述文字
 
+    def reopen(self, log: TextIO) -> None:
+        """换一个新文件接着写，开头照样先写屏幕信息。"""
+        self.log = log
+        for info in self.screens.values():
+            log.write(info + "\n")
+
     def __call__(self, event: dict) -> None:
         kind = event.get("type")
         if kind == "lifecycle" and event.get("state") == "start":
@@ -62,7 +68,7 @@ class TextOutput:
             self._line(event, tr("画面：{n}（{p}%）", "Screen: {n} ({p}%)", n=event.get("name", ""), p=round(float(event.get("score") or 0) * 100)))
         elif kind == "object":
             self._line(event, str(event.get("text", "")))
-        elif kind == "motion":
+        elif kind in ("motion", "trend"):
             self._line(event, str(event.get("text", "")))
         elif kind == "state":
             self._line(event, tr("状态变了：{t}", "State changed: {t}", t=event.get("text", "")))

@@ -46,7 +46,7 @@ KEEP_MINUTES = 5.0  # 局面保留这么多分钟（给 glance ask 当上下文�
 EVENT_LINES = 40  # 每轮最多写进提示词这么多条事件（一模一样的合成一条）
 IMAGE_SIDE = MAX_SIDE  # 送给模型的图长边缩到这么多像素（默认 1024，和以前一样；为了看清小字不调小）
 ASK_FILE = "glance-ask.json"
-WATCH = ("text", "icon", "focus", "window", "rule", "digest", "label", "motion")  # 订阅的事件
+WATCH = ("text", "icon", "focus", "window", "rule", "digest", "label", "motion", "trend")  # 订阅的事件
 GAME_EVERY = 45.0  # 游戏模式 slow：两次描述之间至少隔这么多秒
 GAME_MODES = ("slow", "off")
 
@@ -125,7 +125,7 @@ def describe(event: dict) -> str:
         return tr("规则 {n}：{t}", "Rule {n}: {t}", n=event.get("name", ""), t=event.get("text", ""))
     if kind == "label":
         return tr("画面像：{n}", "Screen looks like: {n}", n=event.get("name", ""))
-    if kind in ("digest", "motion"):
+    if kind in ("digest", "motion", "trend"):
         return str(event.get("text", ""))
     if kind == "window":
         if event.get("moved"):

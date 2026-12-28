@@ -61,6 +61,38 @@ def new_frame(ctx, value):
     ctx.image = np.full((90, 160, 3), value, np.uint8)
 
 
+def test_text_vectors_are_saved_and_a_broken_file_is_redone(tmp_path, monkeypatch):
+    import onnxruntime
+    import tokenizers
+
+    from glance.labels import text_vectors
+
+    runs = []
+
+    class Session:
+        def __init__(self, *a, **kw): ...
+
+        def run(self, names, feeds):
+            runs.append(len(feeds["input_ids"]))
+            return [np.ones((len(feeds["input_ids"]), 4), np.float32)]
+
+    class Tok:
+        from_file = staticmethod(lambda path: Tok())
+        enable_padding = enable_truncation = lambda self, *a, **kw: None
+
+        def encode_batch(self, texts):
+            return [type("E", (), {"ids": [1, 2]}) for _ in texts]
+
+    monkeypatch.setattr(onnxruntime, "InferenceSession", Session)
+    monkeypatch.setattr(tokenizers, "Tokenizer", Tok)
+    (tmp_path / "text_model_quantized.onnx").write_bytes(b"model")
+    texts = [f"a photo of a {i}" for i in range(40)]
+    assert text_vectors(texts, tmp_path).shape == (40, 4) and runs == [32, 8]
+    assert text_vectors(texts, tmp_path).shape == (40, 4) and runs == [32, 8]  # 第二次直接用存下的
+    next(tmp_path.glob("text-*.npy")).write_bytes(b"broken")
+    assert text_vectors(texts, tmp_path).shape == (40, 4) and len(runs) == 4
+
+
 def test_parse_labels():
     assert parse_labels(["a", {"name": "菜单", "text": "a game menu"}, {"text": "b"},
                          {"name": "网页", "text": ["a web page", " a website ", ""]}]) == [

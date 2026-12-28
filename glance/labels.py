@@ -21,6 +21,8 @@ python -m glance label-test 图片.png ...：用配置里的标签给截图打�
 """
 
 import contextlib
+import hashlib
+import json
 import logging
 import sys
 import threading
@@ -126,9 +128,11 @@ def providers(device: str) -> list[str]:
     return [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider") if p in have] + ["CPUExecutionProvider"]
 
 
-def open_session(path: Path, device: str = "auto", threads: int = THREADS, check=None, dims: dict | None = None):
+def open_session(path: Path, device: str = "auto", threads: int = THREADS, check=None, dims: dict | None = None,
+                 data: bytes | None = None):
     """打开一个 ONNX 模型，能用显卡就用显卡。check(session)：试跑一次；显卡上打不开或跑不了时退回 CPU。
     dims：把模型里「可变的尺寸」定死，如 {"batch_size": 1}（显卡上尺寸固定才快）。
+    data：改过的模型内容（见 objects.dfine_fix），不写就读 path。
 
     DirectML（onnxruntime-directml，N 卡、A 卡、Intel 显卡都行）：有两块显卡时选快的那块（独立显卡）。"""
     import onnxruntime as ort
@@ -144,6 +148,8 @@ def open_session(path: Path, device: str = "auto", threads: int = THREADS, check
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")  # 没活时不空转（见 ocr._no_spinning）
         for dim, value in (dims or {}).items():
             opts.add_free_dimension_override_by_name(dim, value)
+        if data:
+            opts.log_severity_level = 3  # 改过的形状和文件里记的不一样，每处都会警告一次，不影响结果
         with_options = []
         for name in names:
             if name == "DmlExecutionProvider":
@@ -153,7 +159,7 @@ def open_session(path: Path, device: str = "auto", threads: int = THREADS, check
                 with_options.append(name)
         try:
             with gpu.LOCK if gpu.DML in names else contextlib.nullcontext():
-                session = gpu.guard(ort.InferenceSession(str(path), opts, providers=with_options))
+                session = gpu.guard(ort.InferenceSession(data or str(path), opts, providers=with_options))
                 if check is not None:
                     check(session)
             if isinstance(session, gpu.Locked):
@@ -166,26 +172,47 @@ def open_session(path: Path, device: str = "auto", threads: int = THREADS, check
             names = ["CPUExecutionProvider"]
 
 
+def text_vectors(texts: list[str], model_dir: Path, threads: int = THREADS) -> np.ndarray:
+    """每句话的向量（归一化）。几百个名字要算十几秒，所以算过的存在模型文件夹里（text-*.npy），下次直接用。"""
+    model = model_dir / "text_model_quantized.onnx"
+    key = hashlib.sha256(json.dumps([model.stat().st_size, texts]).encode()).hexdigest()[:16]
+    cache = model_dir / f"text-{key}.npy"
+    try:
+        saved = np.load(cache)
+        if saved.shape[0] == len(texts):
+            return saved
+    except (OSError, ValueError):  # 没算过，或者文件坏了：重新算
+        pass
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    opts = ort.SessionOptions()
+    if threads > 0:
+        opts.intra_op_num_threads = threads
+    tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+    tok.enable_padding(length=TEXT_LEN, pad_id=0)
+    tok.enable_truncation(TEXT_LEN)
+    ids = np.array([e.ids for e in tok.encode_batch(texts)], dtype=np.int64)
+    session = ort.InferenceSession(str(model), opts, providers=["CPUExecutionProvider"])
+    embs = np.concatenate([session.run(["pooler_output"], {"input_ids": ids[i:i + 32]})[0] for i in range(0, len(ids), 32)])  # 一起算很占内存
+    embs = embs / np.linalg.norm(embs, axis=1, keepdims=True)
+    try:
+        part = cache.with_suffix(".part")
+        with open(part, "wb") as f:
+            np.save(f, embs)
+        part.replace(cache)
+    except OSError:  # 存不下就算了，下次再算
+        pass
+    return embs
+
+
 class Labeler:
     """SigLIP 2：先把标签文字变成向量（只做一次），之后每张图只跑看图的一半。"""
 
     def __init__(self, labels: list[tuple[str, str]], model_dir: Path, device: str = "auto", threads: int = THREADS):
-        import onnxruntime as ort
-        from tokenizers import Tokenizer
-
         self.names = [n for n, _ in labels]
-        opts = ort.SessionOptions()
-        if threads > 0:
-            opts.intra_op_num_threads = threads
-        tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
-        tok.enable_padding(length=TEXT_LEN, pad_id=0)
-        tok.enable_truncation(TEXT_LEN)
         flat = [t.lower() for _, texts in labels for t in texts]
-        ids = np.array([e.ids for e in tok.encode_batch(flat)], dtype=np.int64)
-        text = ort.InferenceSession(str(model_dir / "text_model_quantized.onnx"), opts, providers=["CPUExecutionProvider"])
-        embs = text.run(["pooler_output"], {"input_ids": ids})[0]
-        del text  # 读标签的模型用完就放掉，省内存
-        embs = embs / np.linalg.norm(embs, axis=1, keepdims=True)
+        embs = text_vectors(flat, model_dir, threads)
         out, i = [], 0
         for _, texts in labels:  # 一个标签有几句描述时取平均
             mean = embs[i:i + len(texts)].mean(axis=0)
