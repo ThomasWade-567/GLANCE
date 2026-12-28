@@ -12,6 +12,10 @@ import threading
 DML = "DmlExecutionProvider"
 LOCK = threading.RLock()
 _kept: list = []  # 打开过的 DirectML 模型：留着引用，不让 Python 释放
+_works: bool | None = None  # available() 试过的结果；None = 还没试
+# 只有一步（y = Relu(x)）的 ONNX 模型，用来试显卡
+TINY = (b'\x08\x07:3\n\x0c\n\x01x\x12\x01y"\x04Relu\x12\x01gZ\x0f\n\x01x\x12\n\n\x08\x08\x01\x12\x04\n\x02\x08\x01'
+        b'b\x0f\n\x01y\x12\n\n\x08\x08\x01\x12\x04\n\x02\x08\x01B\x04\n\x00\x10\x0b')
 opened: dict = {}  # (文件, 选项) -> 已经打开、能用的 DirectML 模型
 
 
@@ -38,9 +42,31 @@ def guard(session):
 
 
 def available() -> bool:
-    """装的是不是显卡版 onnxruntime（见 gpu.bat）。"""
+    """显卡能不能用：装的是显卡版 onnxruntime（见 gpu.bat），而且真的能在显卡上建模型。每次启动只试一次。"""
+    global _works
     try:
         import onnxruntime
     except ImportError:
         return False
-    return DML in onnxruntime.get_available_providers()
+    if DML not in onnxruntime.get_available_providers():
+        return False
+    with LOCK:
+        if _works is None:
+            _works = _try(onnxruntime)
+        return _works
+
+
+def _try(onnxruntime) -> bool:
+    """建一个只有一步的小模型。没有显卡、只有 Windows 自带的软件显卡、驱动坏了，都会建不成。"""
+    opts = onnxruntime.SessionOptions()
+    opts.enable_mem_pattern = False  # DirectML 要求关掉
+    opts.log_severity_level = 4
+    device = {"performance_preference": "high_performance", "device_filter": "gpu"}
+    try:
+        session = onnxruntime.InferenceSession(TINY, opts, providers=[(DML, device)], enable_fallback=0)
+    except Exception:
+        return False
+    if DML not in session.get_providers():
+        return False
+    _kept.append(session)
+    return True

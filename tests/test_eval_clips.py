@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from eval.clip import ClipReader, ClipWriter, changed_boxes
-from eval.record import SCENES, record
+from eval.record import PAGES, SCENES, page_answers, record, shift
 from eval.run import eval_config, grade, summary, text_accuracy, totals
 from glance.backends import Backend, Frame
 from glance.pipeline import WinApi
@@ -63,7 +63,8 @@ def test_record_blacks_out_hidden_apps(tmp_path):
     folder = tmp_path / "x"
     folder.mkdir()
     (folder / "old").write_text("上一次录的", encoding="utf-8")
-    record(folder, 0.5, Selection("deny", ["chat.exe"]), [FakeScreen()], MON, SCREENS, win=api)
+    record(folder, 0.5, Selection("deny", ["chat.exe"]), [FakeScreen()], MON, SCREENS, ({"marks": [{"at": 9}]}, time.time() - 2), win=api)
+    assert 6 < json.loads((folder / "answers.json").read_text(encoding="utf-8"))["marks"][0]["at"] <= 7
     assert not (folder / "old").exists()
     assert "私人聊天" not in (folder / "clip.jsonl").read_text(encoding="utf-8")
     r = ClipReader(folder)
@@ -126,6 +127,20 @@ def test_eval_config_never_reaches_outside(tmp_path):
 
 def test_scene_names_are_unique():
     assert len({s[0] for s in SCENES}) == len(SCENES)
+
+
+@pytest.mark.parametrize("page", sorted(PAGES.glob("*.html")), ids=lambda p: p.stem)
+def test_page_answers_fit_the_scene(page):
+    seconds = {s[0]: s[2] for s in SCENES}[page.stem]
+    answers = page_answers(page)
+    assert set(answers) <= {"text", "objects", "marks", "things", "happened"}
+    for a in (a for part in answers.values() for a in part):
+        assert 0 <= a["at"] < seconds if "at" in a else 0 <= a["from"] < a["to"] <= seconds
+
+
+def test_shift_to_clip_time():
+    moved = shift({"text": [{"from": 0, "to": 8, "has": ["a"]}], "happened": [{"at": 5, "what": "b"}]}, 0.5)
+    assert moved == {"text": [{"from": 0, "to": 7.5, "has": ["a"]}], "happened": [{"at": 4.5, "what": "b"}]}
 
 
 def test_queue_score(tmp_path):

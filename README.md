@@ -8,7 +8,7 @@ A source-available, local-first framework for real-time screen perception.
 
 GLANCE continuously watches your computer screen. Small models and classic algorithms detect "what changed" locally, and a large model steps in only when deeper understanding or a response is needed. Developers will be able to build all kinds of visual AI assistants on top of it through plugins.
 
-> **Status: v0.6.5 done, v0.7 in progress.** GLANCE is a Windows tool that captures up to 60 frames per second while the screen moves, writes down new text and the icons you choose, and sends everything it notices as structured events to [plugins](#plugins). Optionally it connects a vision model (local Ollama by default) that answers by rules you write, keeps track of the "current scene", and answers [your questions](#current-scene-and-questions-builtinscene-glance-ask) any time.
+> **Status: v0.7 done, v0.8 in progress.** GLANCE is a Windows tool that captures up to 60 frames per second while the screen moves, writes down new text and the icons you choose, and sends everything it notices as structured events to [plugins](#plugins). Optionally it connects a vision model (local Ollama by default) that answers by rules you write, keeps track of the "current scene", and answers [your questions](#current-scene-and-questions-builtinscene-glance-ask) any time.
 
 > **GLANCE is not provided for cheating.** Don't use it to gain an unfair advantage in games against other people; see [Statement of use](#statement-of-use).
 
@@ -65,7 +65,7 @@ cd %USERPROFILE%\Desktop
 git clone https://github.com/ThomasWade-567/glance.git
 ```
 
-**For programmers: install as a Python package.** Each [release](https://github.com/ThomasWade-567/glance/releases) has a `.whl` file. Download it, then run `pip install glance-0.6.5-py3-none-any.whl`. After that, the `glance` command works the same as `python -m glance`.
+**For programmers: install as a Python package.** Each [release](https://github.com/ThomasWade-567/glance/releases) has a `.whl` file. Download it, then run `pip install glance-0.7.0-py3-none-any.whl`. After that, the `glance` command works the same as `python -m glance`.
 
 ## Use
 
@@ -100,15 +100,32 @@ When run in a black window, GLANCE doesn't watch that window, so it never reads 
 
 - **Home**: start and pause, the AI Auto switch, how much of the PC GLANCE uses, and the last few things it saw (kept in memory only).
 - **AI Auto** (v0.6.5, on Home and in the tray icon's right-click menu): a connected AI turns recognition features on and off as it needs them, and Home shows which ones are on. See [below](#ai-auto).
+- **Text mode** (v0.7): the first time the window opens it asks for full mode (masks nothing) or privacy mode (in development). See [Privacy and fair play](#privacy-and-fair-play).
 - **What to watch**: when watching the whole screen, click an app to hide it; or switch to watching only chosen apps. Each mode keeps its own list, so switching back and forth loses nothing.
 - **Advanced**: everyday / full power, and switches for the common features, that is `uia`, `builtin:objects`, `builtin:motion`, `builtin:mcp`, `builtin:memory` and `builtin:logfile` in `glance-config.json`, plus "Tell the AI about changes" (the `push` option of `builtin:mcp`). Only on/off changes; your other options stay as they are. Everything else is still set in the config file.
 - **Labels** (v0.6.5): pick a label group per app (built in: video, web page, game; or your own), and the text GLANCE reads is marked with what it is, e.g. `[subtitle]`, `[live comment]`, `[heading]`. A browser can use different groups by window title. Labels come from position, size, movement and the kind of control, not from a model; when unsure, text stays unmarked. For groups made for moving pictures (video, game) GLANCE also reads the app's window about every 0.7 s while it plays, because subtitles and sliding comments are otherwise mostly missed; this uses more CPU. In the config: `tag_apps` and `tag_sets`, see `glance/tags.py`.
 - **The eye icon next to the clock**: open eye = watching, closed eye = paused, exclamation mark = something went wrong. Right-click for pause, full power and quit. By default × only puts the window in the tray and GLANCE keeps watching.
-- **Settings**: start with Windows, whether closing the window keeps GLANCE in the tray or quits, appearance, language, highest capture rate (`max_fps` in the config), how far back the AI can look, opening the logs and the config file, updates.
+- **Settings**: start with Windows, whether closing the window keeps GLANCE in the tray or quits, appearance, language, highest capture rate (`max_fps` in the config), how far back the AI can look, opening the logs, how long logs are kept and clearing everything saved ([below](#what-is-saved-on-disk-and-clearing-it)), the config file, updates.
 
 **Updates**: once a day GLANCE asks GitHub whether `main` has a newer version (can be turned off). It only tells you; it installs when you press "Update now", then restarts. No screen content is sent. This needs a `git clone` install, on the `main` branch, with unchanged code; otherwise your files are left alone and the page says why.
 
 Pausing really stops the process that watches the screen, so an AI can't ask it anything either. Changing a setting restarts that process, which takes a few seconds. GLANCE can't see its own window, and with it any other program run by `pythonw.exe`. Needs WebView2, which is part of Windows 11 and present on most Windows 10 PCs.
+
+### What is saved on disk, and clearing it
+
+Everything is in the `logs` folder, on this PC only:
+
+| File | What | How long |
+|---|---|---|
+| `glance-date-time.log` / `.jsonl` | The text log ("Keep a log" under Advanced) | "Keep logs for" on the Settings page |
+| `memory.db` | [Long-term memory](#long-term-memory-builtinmemory), if on | 30 days, at most 200 MB (its own settings) |
+| `perf-date-time.jsonl` | GLANCE's own use, numbers only | Same as the logs |
+| `model-usage.jsonl` | Calls and cost of models, no screen content | Kept, because the daily spending cap needs it |
+
+- **Keep logs for** (v0.7): 7, 30 or 90 days, or forever. With a number of days, older logs are deleted at start and once an hour, and above 1000 MB in total the oldest go first. If you update from an earlier version nothing is deleted until you choose; a new install starts with 90 days. The window tells you how much a choice would delete and asks first. In the config: `"logs": {"days": 90, "max_mb": 1000}`; without `days`, or with 0, nothing is deleted. While it is on, a GLANCE that runs for days starts a new log file each day. Logs with a file name of your own (`"path"`) are never deleted automatically.
+- **Clear everything saved** (v0.7, Settings page): after asking, deletes all logs and long-term memory, and empties "Seen recently" on Home. GLANCE stops for a few seconds, so nothing is written in between, then goes on. The AI can't do this.
+- **Not cleared**: your settings, hidden apps and labels, `model-usage.jsonl`, files GLANCE didn't name, logs written outside the `logs` folder (the window lists them), copies and backups you made, and whatever was already sent to an AI company. If another program has a file open it is left as it was, and the window says so.
+- Files don't go to the recycle bin; their content is overwritten with zeros before deleting. On an SSD, or with Windows restore points or a synced folder, traces may still be left. Disk encryption (BitLocker) covers that better.
 
 ### AI Auto
 
@@ -350,11 +367,12 @@ OCR is the step that uses the most CPU. You can tune it in `glance-config.json`:
 | Setting | What it does |
 |---|---|
 | `"ocr_threads"` | The most CPU cores OCR may use, default 4. `0` = no limit (the v0.3 behavior: it takes every core, and the PC stutters briefly during OCR) |
-| `"ocr_cls"` | `false` = skip the text direction check. On by default: in tests turning it off saved almost no time and lost a few stray characters |
+| `"ocr_cls"` | `true` = first check whether text is upside down. Off by default: text on a screen is almost always upright, and short numbers in fancy fonts were often taken for upside-down text (97.6% read as %926). Turn it on only to read upside-down text |
 | `"ocr_min_side"` | Before finding text, enlarge the area so its short side is at least this many pixels. Default `0` = don't enlarge; `736` is the v0.3 behavior. Changed areas are often thin strips, and enlarging makes them very wide, which is the slowest part, and in tests it did not make small Chinese text more accurate |
 | `"ocr"` | `"full"` (default): read every changed area; `"rules"`: only run the `ocr` rules in rule packs (for games where only fixed spots matter); `"off"`: no OCR at all |
 | `"ocr_reread"` | Lines read with confidence below this are cropped from the image, enlarged 2x and read once more; the better-scored reading wins (text and score together). Default `0.8`; `0` = off. At most 5 lines per OCR pass |
 | `"ocr_confirm"` | A new line of text is reported only after it is seen in this many OCR rounds in a row (same text, about the same place), so text that flashes by for one round (mid-animation misreads) is dropped. A picture that has settled counts as two rounds in one read; one that is still moving (video, games) is read again 0.1 s later. Default `2`; `1` = off |
+| `"trends"` | Notices numbers and horizontal bars that rise, fall or drop fast, and sends `trend` events (v0.7, default `true`). A changing number is read by itself up to 4 times a second; `false` turns it off |
 | `"ocr_device"` | `"auto"` (default): read text on the GPU after `gpu.bat`, which is much faster; `"cpu"`: processor only, leaving the GPU to games |
 
 Also, an area that is exactly the same as one read recently (for example when switching back and forth between windows) is not read again; the earlier result is reused.
@@ -630,26 +648,29 @@ New in v0.5. A small local model "labels" the screen: you write a few labels as 
 
 ## Object detection (`builtin:objects`, a local small model)
 
-New in v0.5, the first step toward understanding pictures without text. A local object detector finds things on screen (cat, car, cup, laptop… the 80 everyday COCO classes), each with a name, a confidence and a box. When what it sees changes (more, fewer, different things) it shows one line like "Objects: cat ×2, remote" and sends an `object` event; it also says when nothing is left. The state line and MCP tag it `(detector guess)`. Off by default.
+New in v0.5, the first step toward understanding pictures without text. A local object detector finds things on screen (cat, car, cup, laptop… over 300 kinds on the GPU, 80 on the CPU), each with a name, a confidence and a box. When what it sees changes (more, fewer, different things) it shows one line like "Objects: cat ×2, remote" and sends an `object` event; it also says when nothing is left. The state line and MCP tag it `(detector guess)`. Off by default.
 
 ```json
-{"name": "builtin:objects", "enabled": true, "options": {"model": "nano"}}
+{"name": "builtin:objects", "enabled": true}
 ```
 
-- The model is Roboflow's RF-DETR (Apache-2.0), run locally with onnxruntime; pictures never leave the computer. On first use it is downloaded from Hugging Face (onnx-community) to `models\rfdetr-nano\` (about 110 MB). `model`: `nano` (default, fastest), `small`, `medium` (more accurate, slower). Cloud CPU, 4 threads: nano about 0.12 s, small about 0.2 s for one whole-picture pass (tiling below runs 5 passes).
+- **Which model**: without `model`, GLANCE uses `dfine-l` when the GPU build of onnxruntime is installed (see `gpu.bat` below) and a GPU really works, and `nano` otherwise. To fix one, write for example `"options": {"model": "nano"}`.
+- `dfine-s` / `dfine-m` / `dfine-l` are D-FINE (Apache-2.0, trained on the 365 classes of Objects365) and know things like barrels, lanterns and work vehicles. They need a score of 0.6 by default. With `recheck` on (the default on the GPU), D-FINE and SigLIP decide the name together: a score from 0.5 is enough when SigLIP clearly agrees, D-FINE's second choice is used when it is clearly SigLIP's first, and boxes can also get one of about 120 common names D-FINE doesn't have (llama, tire, generator...; not with `classes`). A name SigLIP finds unlikely is dropped. Shoes, gloves, glasses, ties and other things worn by people are never reported, because that would tell that someone is there. `dfine-l` is about 126 MB; its first start takes about 20 s to work out the vectors for the names, which are saved, and later starts take about 3 s.
+- Full replays of 16 test clips (office work, photos, videos, single-player games) on an RTX 3070 Ti laptop: `dfine-l` got 43 to 48 different names right and 6 to 11 wrong per run, `nano` 20 right and 12 to 16 wrong. One look took about 365 ms against 295 ms, with about 300 MB more video memory. With the names decided together (26 clips, two runs each) 66 different names were right and 14 wrong per run, against 60 right and 11 to 13 wrong before, for about 30 ms more per look. Trees, doors and stairs are still mostly missed, because D-FINE finds no box for them, and both models often miss cars seen from above.
+- `nano`, `small` and `medium` are Roboflow's RF-DETR (Apache-2.0), run locally with onnxruntime; pictures never leave the computer. On first use it is downloaded from Hugging Face (onnx-community) to `models\rfdetr-nano\` (about 110 MB). `nano` is the fastest, `small` and `medium` are more accurate and slower. Cloud CPU, 4 threads: nano about 0.12 s, small about 0.2 s for one whole-picture pass (tiling below runs 5 passes).
 - **People (off by default)**: list programs in `people_apps`, e.g. `["player.exe"]`, and `person` is reported only while one of them is in front: that someone is there, where, and which way they move. Not who it is, and not friend or foe. GLANCE can't tell which program is a game, so **don't list games played against other people**: there it would give away enemy positions (fair-play rule).
-- The model input is only 384×384, so a shrunk whole screen loses small things. By default it looks at the whole picture once plus 2×2 overlapping tiles, 5 passes, then merges duplicate boxes (nano about 0.5 s on CPU). `tiles`: 1 = whole picture only (5× faster, small things missed), 3 = 3×3 (finer, about 1 s). On a Windows test PC, whole-picture-only found nothing for a 640×480 cat photo in the top-left of a 2560×1440 screen; with tiles (cloud) the cats and remote were found.
-- Known weak spots: very small things are still missed; COCO has only 80 classes and most game things are not among them.
+- `nano` takes only 384×384 pixels (D-FINE 640×640), so a shrunk whole screen loses small things. By default it looks at the whole picture once plus 2×2 overlapping tiles, 5 passes, then merges duplicate boxes (nano about 0.5 s on CPU). `tiles`: 1 = whole picture only (5× faster, small things missed), 3 = 3×3 (finer, about 1 s). On a Windows test PC, whole-picture-only found nothing for a 640×480 cat photo in the top-left of a 2560×1440 screen; with tiles (cloud) the cats and remote were found.
+- Known weak spots: very small things are still missed; both models know a limited set of classes, and many game things are not among them.
 - Dark or stylized game scenes are unreliable: in a dark single-player game with a cat as the hero, only 6 of 28 clear pictures were called `cat`, 11 were called another animal; in a brightly lit driving game 94 of 108 boxes were right. A larger model or `recheck` did not help.
 - A `tv` or `laptop` covering 30% of the screen or more is dropped: it is nearly always a browser or player window.
 - At most one event every `min_gap_s` seconds (default 5, `0` = no limit); changes in between are merged, and things that came and went are not mentioned. Bags left unattended or taken don't wait. A kind of object that has just appeared only waits for its own last report, not for other objects, so something visible for only a second or two still gets reported.
 - A change must be seen `confirm` times in a row (default 2) to count. No model run while the picture is still; hidden windows are blacked out first.
 - **On the GPU (optional, 7-9× faster)**: close GLANCE and double-click `gpu.bat`; it swaps onnxruntime in `.venv` for its GPU build (DirectML: NVIDIA, AMD or Intel). `gpu.bat off` switches back. `builtin:labels` uses the GPU too, and a model the GPU can't run falls back to the CPU. Measured on an RTX 3090: one tiled look went from 383 ms to 49 ms, using about 270 MB more video memory (about 650 MB with SigLIP). At full power (`start-full.bat`) the GPU does 5 looks a second with changes confirmed by time, see Tracking (2 looks a second with naming/recheck); your own `every_s` and `confirm` win. The GPU build is an older version of onnxruntime. Text recognition uses the GPU too (`"ocr_device": "cpu"` turns that off).
-- Options: `tiles` (default 2), `min_score` (default 0.5), `classes` (only these, e.g. `["cat", "dog"]`), `apps`, `every_s` (default 1 on the CPU, 0.2 on the GPU at full power), `confirm`, `min_change`, `device`, `threads`, `model_dir`, `download`.
+- Options: `tiles` (default 2), `min_score` (default 0.5, D-FINE 0.6), `classes` (only these, e.g. `["cat", "dog"]`), `apps`, `every_s` (default 1 on the CPU, 0.2 on the GPU at full power), `confirm`, `min_change`, `device`, `threads`, `model_dir`, `download`.
 
 **Try it on screenshots first**: `.venv\Scripts\python -m glance object-test shot1.png shot2.png` (optionally `--model small`, `--min-score 0.3`, `--tiles 1`, `--recheck`, `--people`; it uses the `builtin:objects` options from `glance-config.json`, e.g. `names`) prints what it found, confidence, box and time.
 
-**Naming boxes and dropping false boxes (SigLIP 2, optional)**: the detector only knows 80 everyday classes and sometimes puts a box like "tv" over a whole window. With `names` (same format as `builtin:labels`' `labels`) or `"recheck": true`, every box is looked at again by the local SigLIP 2 model (the same files as `builtin:labels`, about 690 MB, downloaded on first use). With neither, `recheck` turns itself on when the detector runs on the GPU at daily power; `"recheck": false` turns it off. On our recorded everyday clips it roughly halved the wrong objects (11 to 4-7 per run) without losing right ones, for 400-700 MB more video memory. On the CPU and at full power it stays off unless you ask for it:
+**Naming boxes and dropping false boxes (SigLIP 2, optional)**: the detector knows a limited set of classes and sometimes puts a box like "tv" over a whole window. With `names` (same format as `builtin:labels`' `labels`) or `"recheck": true`, every box is looked at again by the local SigLIP 2 model (the same files as `builtin:labels`, about 690 MB, downloaded on first use). With neither, `recheck` turns itself on when the detector runs on the GPU at daily power; `"recheck": false` turns it off. On our recorded everyday clips it roughly halved the wrong objects (11 to 4-7 per run) without losing right ones, for 400-700 MB more video memory. On the CPU and at full power it stays off unless you ask for it:
 
 ```json
 {"name": "builtin:objects", "enabled": true, "options": {"names": [
@@ -659,7 +680,7 @@ New in v0.5, the first step toward understanding pictures without text. A local 
 ```
 
 - Each box chooses only between the detector's class, your `names` and "UI" (window, web page, icon, wallpaper). UI wins → the box is dropped as a false detection. One of your names wins with at least `name_score` (default 0.5) → the box is renamed (`named_by: "siglip"`, `detector_name`, `name_score` in the event).
-- With `names`, boxes down to `propose_score` (default 0.3) are also looked at, because things outside the 80 classes usually get a low score; such a box is kept only if it gets one of your names.
+- With `names`, boxes down to `propose_score` (default 0.3) are also looked at, because things the detector does not know usually get a low score; such a box is kept only if it gets one of your names.
 - `names` are best for things outside the 80 COCO classes. To rename a COCO class, add `"replaces": "remote"` (or a list) to the name: every box of that class is then called by your name (still dropped if it looks like UI). Without it, a name that means the same as the detector's class splits the vote (about 50/50 in testing), so two remotes in one picture could get two different names.
 - A box renamed by SigLIP that only wraps a smaller box of the same name (a "bed" under a cat renamed to "cat") keeps the detector's name, because SigLIP was looking at the cat inside it.
 - **Not for telling people apart**: names that describe people (person, player, enemy, soldier, character, 人, 玩家, 敌人…) are refused (fair-play rule).
@@ -685,6 +706,19 @@ New in v0.5, the first step toward understanding pictures without text. A local 
 - It is off by default because on ordinary desktops something moves almost all the time (typing, animations), so the extra passes run almost every look; emoji cars and balls are reported as car and sports ball; and a still thing that someone just walked past can be misread too (a traffic cone as a fire hydrant). Best for video, together with `apps`.
 - While the camera moves or the page scrolls it does nothing. With many small moving things in different places, they have to wait their turn.
 - People: same rule as above, only in `people_apps` programs. Zoom sees farther, so **don't use it for games played against other people** (fair-play rule).
+
+**A second look (`second_look`, optional, off by default)**: when the detector says "this is a lamp", that small part is cut out and Qwen3.5-2B on this PC is asked if that is right. If not, it is not reported. In the window this is "Double-check objects" under Advanced, or write it yourself:
+
+```json
+{"name": "builtin:objects", "enabled": true, "options": {"second_look": true}}
+```
+
+- Needs an NVIDIA graphics card and [Ollama](https://ollama.com) installed and running. The model `qwen3.5:2b-q8_0` is downloaded on first use; until then things are recognized as usual. Pictures never leave the PC, and people are never asked about.
+- Only new things are asked about, about 0.1 s each (RTX 3070 Ti laptop). GLANCE waits 2 seconds at most, then reports as usual. An answer is remembered for the same thing in the same place.
+- Takes about 3.1 GB of GPU memory. Loads only when more than 4500 MB is free and there is something to ask; unloads when less than 1000 MB is left (a big game starts), trying again after a minute at the earliest, and after 4 minutes with nothing to ask. While it is not loaded, everything works as if this were off.
+- Full replays of 16 test clips: wrong names per run went from 7 down to 1 or 2, and right names from 50 down to 40 to 44 (mostly bicycles, scooters, potted plants and cups were lost). On 10 more clips not used for tuning, wrong names went from 4 to 6 down to 1 or 2, with about the same right names. Turn it on for fewer mistakes, leave it off to recognize more.
+- It only drops names, it never adds any. A car that drives by quickly may be missed while waiting for the answer.
+- Settings: `"second_look": {"model": "...", "need_mb": 4500, "low_mb": 1000}`, also `base_url` (this PC only) and `download`. With less memory, `qwen3.5:2b-q4_K_M` takes about 2.4 GB and drops more right names.
 
 **Suspicious small changes go to the vision model (`suspect`, optional, off by default)**: a distant car in a video is only a dozen pixels, too small for the detector. With `suspect`, GLANCE watches for things that are tiny, not recognized and keep drifting one way, enlarges that spot and asks the vision model what it is. Only a useful answer is shown, e.g. "Something small moving right (top-right), maybe: a white car" (a `model` event with `trigger` `suspect`, tagged `(model guess)` in MCP).
 
@@ -763,9 +797,9 @@ New in v0.6.5, off by default. With it on, the AI can answer "what was that erro
 ```
 
 - It keeps the text that was read, window titles, and what models and rules said, with the time, app and window. **No pictures.** Everything is in one file, `logs\memory.db`, on this PC only; the file is not encrypted, so anyone who can open your folder can read it.
-- Anything older than `days` is deleted, and above `max_mb` the oldest goes first. To clear it all, close GLANCE and delete the file.
+- Anything older than `days` is deleted, and above `max_mb` the oldest goes first. To clear it all, use "Clear everything saved" on the Settings page, or close GLANCE and delete the file. Turning the feature off does not delete what is saved.
 - The same text seen again within 10 minutes is one entry, with its start, end and count.
-- Codes and passwords are masked before they are stored and again in search results. For an app hidden later, what was remembered before is no longer given to the AI, but stays in the file.
+- In privacy mode, codes and passwords are masked before they are stored and again in search results. For an app hidden later, what was remembered before is no longer given to the AI, but stays in the file.
 - The lines the AI finds go to the model behind it. Only what is seen after turning it on is remembered; older `.log` files are not searched.
 
 ### Watching for something (`watch`)
@@ -836,11 +870,14 @@ To record a file, turn on `builtin:logfile` with `"format": "jsonl"` (see above)
 - **Fair play.** GLANCE may show public game information, the kind anyone can look up on a wiki. GLANCE does not have, and will not accept, features, icon packs or plugins that control the mouse or keyboard, detect enemies and point out where they are, or otherwise react in a match on the player's behalf.
 - **`glance ask` is local only.** It listens on `127.0.0.1` only and needs a one-time token, so other computers on your network can't reach it.
 - **Plugins run with your rights.** GLANCE does not sandbox plugins: a plugin can do anything a Python program can, including network access. Only add plugins you trust.
-- **Codes, passwords, keys, card and ID numbers in text are masked.** Verification codes, whatever follows "Password:", API keys, tokens, bank card numbers, CVV, bank account numbers, ID card, passport and social security numbers and the like become `●●●●●●` before text is logged, shown, or given to plugins or an AI (including every text result over MCP). Always on, nothing to set up. It works by rules, so it misses some and occasionally hides too much:
-  - **Pictures are not masked.** Codes stay visible in the pictures `look_at` and `look_back` send to the AI, and in what vision models see. Put apps the AI must not see on the deny list.
+- **You choose whether codes and passwords are masked.** From v0.7 there are two text modes; the window asks once, on a new install and after an upgrade, and runs in privacy mode until you choose. Change it later under Advanced, or with `"text_mode": "full"` or `"privacy"` in the config; the AI can't change it.
+  - **Full mode** reads as much as it can and masks nothing: codes, passwords, card and ID numbers go to plugins and the AI (and so to the company behind a cloud AI) as they are, and into the log and long-term memory if those are on. Going back to privacy mode doesn't delete what was saved (you can [clear it](#what-is-saved-on-disk-and-clearing-it)); search results are masked again. Numbers with nothing next to them that says what they are, and numbers that never stop changing, are still left out in both modes, because they are mostly noise.
+  - **Privacy mode** (in development, to be improved after v1.0) masks what it recognizes, and may leave some text out. The points below are about this mode.
+- **What privacy mode masks: codes, passwords, keys, card and ID numbers in text.** Verification codes, whatever follows "Password:", API keys, tokens, bank card numbers, CVV, bank account numbers, ID card, passport and social security numbers and the like become `●●●●●●` before text is logged, shown, or given to plugins or an AI (including every text result over MCP). It works by rules, so it misses some and occasionally hides too much:
+  - **Pictures are not masked in either mode.** Codes stay visible in the pictures `look_at` and `look_back` send to the AI, and in what vision models see. Put apps the AI must not see on the deny list.
   - Numbers with no "verification code" wording nearby (in an authenticator app, only 6-digit codes next to a well-known service name such as GitHub or Google are masked), passwords with nothing marking them or shown as letters only, wallet recovery phrases, and text OCR misreads can slip through. Phone numbers, email addresses and card expiry dates are not masked. For banking, payment and password manager apps, the deny list is safer.
   - Logs written earlier are not changed; delete them if you don't want to keep them.
-- **Your logs are yours.** Logs may contain whatever text was on your screen (messages, emails). They are plain files in the `logs` folder; delete them whenever you like.
+- **Your logs are yours.** Logs may contain whatever text was on your screen (messages, emails). They are plain files in the `logs` folder; delete them whenever you like, or [let GLANCE do it](#what-is-saved-on-disk-and-clearing-it).
 
 ## Known limitations
 
@@ -849,7 +886,9 @@ To record a file, turn on `builtin:logfile` with `"format": "jsonl"` (see above)
 - **Icons only match the pictures you give.** Icon recognition compares pixels, so an icon that changes color, animates or changes size a lot won't match; other picture changes aren't reported (a vision model can cover them).
 - **Not instant.** A region is read only after it stops changing (about 0.15 s), and OCR takes from a fraction of a second to a few seconds per region (bigger regions take longer), so text usually appears about a second late. A region that never stops changing (video, games) is read at most once every 2 seconds. OCR is the slowest step.
 - **Vision models make mistakes.** They misread small text, mix up content from several windows, and sometimes invent details. Trust the text on screen for anything important.
-- **Changes that are only a number are often not reported.** When just the digits in a line change (a counter, a progress figure), only that small area is read again, and most bare numbers are left out on purpose.
+- **A change that is only a number is reported once it stops.** When just the digits in a line change (a counter, a progress figure), the whole line is reported after it has stood still for 2 seconds, at most once every 30 seconds in the same place, always with the newest value. Numbers that never stop (stopwatches, frame rates, progress that moves every second) are not reported until they do, and a change that is only a clock time (14:35) or "3 minutes ago" is not reported. Over a moving background (a frame rate on top of a video or animated wallpaper) such numbers can still be reported now and then. In privacy mode, a number of 6 or more digits without commas that is replaced as a whole may be a code and is not reported; new numbers in a place where a code was masked are also left out when in doubt. Bare numbers with no words next to them are still mostly left out.
+- **Numbers and bars that rise, fall or drop fast are reported in one sentence** (v0.7), e.g. `The bottom-right number (next to "km/h") is rising: 43 → 120 in 3 s`. It works the same in every program, and each rise or fall is reported once. Not reported: stopwatches and countdowns, frame rates, network speeds, CPU and GPU figures, single digits (such as a gear), numbers that keep going up and down, scrolling lists. Vertical, round or very thin (under 6 pixels) bars are not seen, nor are filling bars whose full length can't be made out. A single big drop is reported only for a number that has been changing in small steps before; otherwise it can't be told from a different number taking its place. It is not pushed to the AI: the AI sees it when it asks what is on screen, reads recent events or waits for `trend` events.
+- **Typed text is read again as a whole line.** While someone types, only a character or two changes at a time, so GLANCE reads pieces. Once the line has stood still for 2 seconds it is read again and reported in full, at most once every 10 seconds in the same place. Code-like text without an explanation nearby is not reported this way.
 - **OCR is not perfect.** Small, stylized or low-contrast text may be misread or missed. Two desktop icon names next to each other are sometimes joined into one line.
 - **Allow mode:** minimized windows can't be read. On Windows 10 the chosen windows get a yellow border (required by Windows Graphics Capture; turned off on Windows 11).
 - **HDR screens** may capture washed out, which hurts recognition.
@@ -880,7 +919,7 @@ Why things were built this way: see [docs/decisions.md](docs/decisions.md).
 - **v0.5**: read-only MCP interface (waiting, checking, looking closely at an area, looking back), screen labels (`builtin:labels`), view/motion detection, object detection and tracking (`builtin:objects`), small models on the GPU, everyday and full power
 - **v0.6**: full GUI (tray icon, what to watch, features, settings, updates)
 - **v0.6.5**: for everyday use: AI Auto, watching for something, long-term memory, masking of codes and passwords, labels per app, text read on the GPU, one start file
-- **v0.7**: a wider test on real recordings, and more accurate recognition
+- **v0.7**: more accurate recognition, more complete and faster text reading, full mode and privacy mode, rising and falling numbers, automatic log cleanup
 - **v0.8-0.9**: other mainstream AI assistants besides Claude, repeated tests on real tasks, stability fixes, docs
 - **v1.0**: AI has reliable "eyes on the screen" through MCP. **Screen only until v1.0**
 - **v2.0 and later**: cameras (e.g. smart glasses), distance and other sensors (events already reserve `modality`)

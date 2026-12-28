@@ -23,7 +23,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, features, i18n, picker, selection, tags, update
+from . import __version__, features, i18n, logstore, mask, picker, second_look, selection, tags, update
 from .i18n import tr
 from .plugins import DEFAULT_PLUGINS
 from .selection import ALLOW, DENY, Selection
@@ -37,13 +37,14 @@ STOP_S = 15.0  # 停的时候最多等这么久，再不停就强行关掉
 RECENT = 5  # 首页显示几条「最近识别」
 UPDATE_EVERY = 24 * 3600.0  # 自动检查更新的间隔（秒）
 OWN = picker.OWN  # 界面自己的程序名（start.bat 用 pythonw.exe 打开它）
-FORWARD = {"lifecycle", "stats", "text", "uia", "focus", "object", "motion", "label", "scene", "model", "rule", "icon", "features"}
+FORWARD = {"lifecycle", "stats", "text", "uia", "focus", "object", "motion", "trend", "label", "scene", "model", "rule", "icon", "features"}
 
 TRAY, QUIT = "tray", "quit"  # 点窗口的 × 时：收到托盘（默认）/ 完全退出。配置里写 "gui": {"on_close": "quit"}
 OFF, STARTING, ON, STOPPING, ERROR = "off", "starting", "on", "stopping", "error"
 FEATURES = {"uia": None, "objects": "builtin:objects", "motion": "builtin:motion", "mcp": "builtin:mcp",
             "memory": "builtin:memory", "log": "builtin:logfile"}
 PUSH = "push"  # 「状态变化提醒」：builtin:mcp 的 push 选项，不是单独的插件
+SECOND = "second_look"  # 「再看一眼」：builtin:objects 的 second_look 选项
 
 
 # ---- 看屏幕的那个进程里用的（--gui-child） ----
@@ -90,6 +91,8 @@ def feature_on(config: dict, name: str) -> bool:
     if name == PUSH:
         push = _mcp_options(config).get("push")
         return push.get("enabled", True) is not False if isinstance(push, dict) else bool(push)
+    if name == SECOND:
+        return any(second_look.wanted(p.get("options") or {}) for p in config.get("plugins", []) if isinstance(p, dict) and p.get("name") == FEATURES["objects"])
     if name == "uia":
         return bool((config.get("uia") or {}).get("enabled", False))
     return any(p.get("name") == FEATURES[name] and p.get("enabled", True)
@@ -103,6 +106,10 @@ def set_feature(config: dict, name: str, on: bool) -> None:
         if on != feature_on(config, PUSH):
             _set_mcp_option(config, "push", {**push, "enabled": on} if isinstance(push, dict) else on or None)
         return
+    if name == SECOND:
+        if on != feature_on(config, SECOND):
+            _set_second_look(config, on)
+        return
     if name == "uia":
         config["uia"] = {**(config.get("uia") or {}), "enabled": on}
         return
@@ -114,10 +121,24 @@ def set_feature(config: dict, name: str, on: bool) -> None:
         plugins.append({"name": FEATURES[name], "enabled": True})
 
 
+def _set_second_look(config: dict, on: bool) -> None:
+    if not any(isinstance(p, dict) and p.get("name") == FEATURES["objects"] for p in config.get("plugins", [])):
+        set_feature(config, "objects", True)
+        set_feature(config, "objects", False)  # 只记下选项，不顺手打开物体识别
+    for p in config["plugins"]:
+        if isinstance(p, dict) and p.get("name") == FEATURES["objects"]:
+            options = p.get("options") or {}
+            old = options.get(SECOND)
+            p["options"] = {**options, SECOND: {**old, "enabled": on} if isinstance(old, dict) else on}
+
+
 # 「设置」页里存在配置 "gui" 下面的几项：可以选什么，第一个是默认
 GUI_CHOICES = {"on_close": (TRAY, QUIT), "theme": ("system", "light", "dark"), "check_updates": (True, False)}
 FPS_CHOICES = (60, 30, 15)
 BACK_CHOICES = (30, 10, 0)
+LOG_DAYS = (0, 7, 30, 90)  # 日志保留几天，0 = 一直保留
+LOG_DIR = Path("logs")
+TEXT_MODES = (mask.FULL, mask.PRIVACY)  # 没选过时界面先问一次，选好之前照隐私模式运行
 
 
 def gui_option(config: dict, name: str):
@@ -198,7 +219,7 @@ class Recent:
             return (e.get("text") or "").replace(tr("关掉了 {closed}；", "Closed {closed}. ", closed=e["closed"]), "") if e.get("app") != OWN else ""
         if kind == "focus" and e.get("app") == OWN:
             return ""
-        if kind in ("focus", "motion", "label", "rule", "icon", "model"):
+        if kind in ("focus", "motion", "trend", "label", "rule", "icon", "model"):
             return e.get("text") or ""
         return (e.get("summary") or "") if kind == "scene" else ""
 
@@ -235,6 +256,7 @@ class Engine:
         self._want = False
         self._again_at = None  # 到这个时间重开一次；None = 不用重开
         self._closing = False
+        self._jobs: collections.deque = collections.deque()  # 要在进程停着时做的事：(函数, 放结果的 dict, 做完的 Event)
         self._tail: collections.deque = collections.deque(maxlen=20)  # 普通提示的最后几行，出错时给人看
         self._cond = threading.Condition()
         self._thread = threading.Thread(target=self._loop, name="gui-engine", daemon=True)
@@ -260,6 +282,19 @@ class Engine:
                 self._again_at = time.monotonic() + self.settle_s
                 self._cond.notify()
 
+    def while_stopped(self, job):
+        """先停下看屏幕的进程，做完 job 再照旧开着。等到做完才返回 job 的结果。"""
+        out, done = {}, threading.Event()
+        with self._cond:
+            self._jobs.append((job, out, done))
+            self._cond.notify()
+        while not done.wait(0.5):
+            if not self._thread.is_alive():
+                raise RuntimeError(tr("Glance 正在退出", "Glance is quitting"))
+        if "error" in out:
+            raise out["error"]
+        return out["value"]
+
     def close(self) -> None:
         with self._cond:
             self._closing, self._want = True, False
@@ -279,15 +314,22 @@ class Engine:
                 again = want and self._again_at is not None and time.monotonic() >= self._again_at
                 if again:
                     self._again_at = None
+                job, out, done = self._jobs.popleft() if self._jobs else (None, None, None)
             if self._proc is not None and self._proc.poll() is not None:  # 自己退出了
                 self._reader.join(2)
                 self._proc = None
                 with self._cond:
                     self._want = want = False
                 self._set(ERROR, "\n".join(list(self._tail)[-3:]) or tr("Glance 已意外停止", "Glance stopped by itself"))
-            if self._proc is not None and (again or not want):
+            if self._proc is not None and (again or job or not want):
                 self._set(STARTING if want else STOPPING)
                 self._halt()
+            if job:
+                try:
+                    out["value"] = job()
+                except Exception as e:  # 交给等着的那一边去报
+                    out["error"] = e
+                done.set()
             if self._proc is None and not want and self.status != ERROR:
                 self._set(OFF)
             if self._proc is None and want:
@@ -367,7 +409,9 @@ class Api:
     def _edit(self, change, restart: bool = True) -> dict:
         with self._lock:
             config = selection.read_config(self._path)
+            before = dict(config)
             change(config)
+            logstore.first_setup(before, config, LOG_DIR)
             write_config(config, self._path)
         if restart:
             self._engine.restart()
@@ -390,9 +434,10 @@ class Api:
             config = selection.read_config(self._path)
             sel = selection.load(self._path) or Selection()
             out.update(mode=sel.mode, apps=sel.apps, monitor=sel.monitor, full=config.get("power") == "full",
-                       features={n: feature_on(config, n) for n in (*FEATURES, PUSH)}, auto=features.allowed(config), first="mode" not in config,
+                       features={n: feature_on(config, n) for n in (*FEATURES, PUSH, SECOND)}, auto=features.allowed(config), first="mode" not in config,
                        settings={**{n: gui_option(config, n) for n in GUI_CHOICES}, "language": config.get("language", "auto"),
-                                 "max_fps": config.get("max_fps", FPS_CHOICES[0]), "look_back": look_back(config), "autostart": autostart_on()})
+                                 "max_fps": config.get("max_fps", FPS_CHOICES[0]), "look_back": look_back(config), "text_mode": mask.text_mode(config),
+                                 "log_days": logstore.settings(config).days, "autostart": autostart_on()})
         except (ValueError, OSError) as e:
             out.update(status=ERROR, error=tr("glance-config.json 读不了：{e}", "Can't read glance-config.json: {e}", e=e))
         return out
@@ -410,7 +455,7 @@ class Api:
         return self._edit(lambda c: c.update(power="full" if full else "daily"))
 
     def set_feature(self, name: str, on: bool) -> dict:
-        if name not in (*FEATURES, PUSH):
+        if name not in (*FEATURES, PUSH, SECOND):
             raise ValueError(name)
         return self._edit(lambda c: set_feature(c, name, bool(on)))
 
@@ -419,7 +464,8 @@ class Api:
 
     def set_option(self, name: str, value) -> dict:
         """「设置」页。只有影响看屏幕的几项才重开那个进程。"""
-        choices = {**GUI_CHOICES, "language": i18n.LANGUAGES, "max_fps": FPS_CHOICES, "look_back": BACK_CHOICES, "autostart": (True, False)}
+        choices = {**GUI_CHOICES, "language": i18n.LANGUAGES, "max_fps": FPS_CHOICES, "look_back": BACK_CHOICES, "text_mode": TEXT_MODES, "log_days": LOG_DAYS,
+                   "autostart": (True, False)}
         if value not in choices[name]:
             raise ValueError(f"{name}: {value!r}")
         if name == "autostart":
@@ -429,6 +475,8 @@ class Api:
             i18n.set_language(value)
         if name == "look_back":
             return self._edit(lambda c: set_look_back(c, value))
+        if name == "log_days":  # 旧日志由看屏幕的进程删，它重开时就清
+            return self._edit(lambda c: c.update(logs={**(c.get("logs") or {}), "days": value}))
         if name in GUI_CHOICES:
             return self._edit(lambda c: c.update(gui={**(c.get("gui") or {}), name: value}), restart=False)
         return self._edit(lambda c: c.update({name: value}))
@@ -443,9 +491,27 @@ class Api:
         return self.state()
 
     def open_logs(self) -> None:
-        folder = Path("logs")
-        folder.mkdir(exist_ok=True)
-        os.startfile(folder.resolve())
+        LOG_DIR.mkdir(exist_ok=True)
+        os.startfile(LOG_DIR.resolve())
+
+    def storage(self, days: float | None = None) -> dict:
+        """硬盘上存了多少。days：改成保留这么多天的话，会删掉几个日志、多大。"""
+        config = selection.read_config(self._path)
+        out = logstore.survey(config, LOG_DIR)
+        s = logstore.settings(config)
+        out["max_mb"] = s.max_mb
+        if days is not None:
+            old = logstore.expired(LOG_DIR, logstore.Settings(days, s.max_mb), time.time())
+            out.update(old=len(old), old_bytes=sum(p.stat().st_size for p in old))
+        return out
+
+    def clear_records(self) -> dict:
+        """「清空记录」：删掉全部日志和长期记忆，不能恢复。确认在网页里做。AI 碰不到这里。"""
+        def job():
+            self._engine.recent = Recent()  # 首页上那几句也不留
+            return logstore.clear(selection.read_config(self._path), LOG_DIR)
+
+        return {"cleared": self._engine.while_stopped(job), **self.storage()}
 
     def open_config(self) -> None:
         subprocess.Popen(["notepad.exe", str(self._path.resolve())])

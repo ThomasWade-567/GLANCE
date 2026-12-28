@@ -33,7 +33,7 @@ Events with a position (`bbox` and `screen`) also have:
 
 `text`, `icon`, `rule`, `uia`, `focus`, `window` and `model` events have `text`: one sentence a language model can read directly. For `text` events it is the line that was read; for `icon`, `focus` and `window` it is generated since v0.4, e.g. "Icon gold_coin appeared (top-right)", "Switched to chrome.exe", in the interface language (Chinese or English).
 
-Codes, passwords, keys, card and ID numbers in every text field of an event are replaced by `●●●●●●` (since v0.6.5, see `glance/mask.py`); a `text` line that is masked entirely sends no event.
+In privacy mode (the default until the user chooses, see `text_mode` in the README), codes, passwords, keys, card and ID numbers in every text field of an event are replaced by `●●●●●●` (since v0.6.5, see `glance/mask.py`); a `text` line that is masked entirely sends no event. In full mode (v0.7) nothing is masked.
 
 Coordinates are physical screen pixels on the virtual desktop: the main screen's top-left corner is (0,0); other screens can have negative coordinates. Screen numbers start at 1 (main screen).
 
@@ -107,6 +107,15 @@ Only when `glance-config.json` has `"uia": {"enabled": true}` (Windows only). Re
 | `tag` | string | New in v0.6.5 (optional): what the text is, e.g. `subtitle`, from the label group chosen for this app; left out when there is none or GLANCE is unsure |
 
 `name` and `value` are each at most 500 characters; longer ones are cut and end with "…".
+
+### `controls`: the switches in the foreground window right now (new in v0.7)
+
+Like `uia`, only when UIA is on. `uia` reports controls that are new or changed, never those that are gone; this event lists all switches, check boxes and radio buttons visible now, and is sent only when the list differs from the last one. When none are left, or UIA is turned off while running, an empty one is sent. Has no `text`. `source` is `core:uia`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `app` | string | Program name of the window |
+| `controls` | list | Each item is `{"name": control name, "state": state}`, states as in the `uia` event |
 
 ### `focus`: the foreground window changed
 
@@ -200,6 +209,20 @@ Sent by `builtin:motion`, with `source: "builtin:motion"`. Estimated from the op
 | `direction` | string | `move_start`, `move_stop`: `forward`, `backward`, `left` (sideways left), `right` (sideways right), `up` (rising, e.g. flying) or `down` (sinking/landing) |
 | `duration_s` | float | `turn`: how long the turn took; `move_stop`: how long the walk was; 0 for `move_start` |
 | `text` | string | E.g. `View turned left about 40°`, `Started moving forward`, `Stopped (moved forward for about 3 s)` |
+
+### `trend`: a number or bar is rising, falling or dropping fast (new in v0.7)
+
+A number (`source: "core:ocr-trend"`) or a horizontal bar (`source: "core:bars"`) in one place keeps changing in one direction. Each rise or fall is reported once; a fall that turns into a fast drop is reported once more. `"trends": false` at the top level of the config turns it off.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `what` | string | `number` or `bar` |
+| `change` | string | `rise`, `fall` or `drop` (fast: at least 30% less within 3 seconds) |
+| `start`, `end` | float | From and to (at the moment of reporting; it may go on changing). For a bar, the percentage filled; if its full length can't be seen, the longest seen counts as full |
+| `seconds` | float | How long it took |
+| `label` | string | Optional: the words on the same line as the number, or a short line right beside it, e.g. `km/h`. It is only nearby, not necessarily the number's name |
+| `bbox`, `screen`, `region`, `app` | | As in `text` events |
+| `text` | string | E.g. `The bottom-right number (next to "km/h") is rising: 43 → 120 in 3 s` |
 
 ### `state`: the state changed (new in v0.5)
 

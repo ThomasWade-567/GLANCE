@@ -5,6 +5,7 @@
 """
 
 import dataclasses
+import itertools
 import threading
 import time
 
@@ -419,6 +420,33 @@ def test_same_region_not_read_twice():
     assert len(ocr.seen) == 2, "第二块和第一块一模一样，不应该再识别"
     assert pipe.stats().ocr_reused == 1
     assert [e["text"] for e in events if e["type"] == "text"] == ["Hello world"]
+
+
+def test_moving_window_stops_trying_whole_rows():
+    """弹幕这种一直在动、整行重读总是不成的窗口：试几次就先停，过一会儿再试；停稳了的照样试，成了就恢复。"""
+    class RowsOCR(FakeOCR):
+        ok, rows_ok = False, None
+
+        def read(self, img, rows=True):
+            self.rows_ok = self.ok if rows else None
+            tried.append(rows)
+            return super().read(img)
+
+    tried, ocr, clock = [], RowsOCR(), itertools.count(1)
+    sel = Selection(DENY, [])
+    pipe = make([FakeBackend()], sel, lambda: ocr, lambda e: None, fake_win([EDITOR]))
+
+    def read(still=False, same=None):
+        pixels = np.full((40, 80, 3), same or next(clock), np.uint8)
+        pipe._read_lines(ocr, Region(1, pixels, 0, 0, [EDITOR], sel.keeps, time.time(), still=still))
+        return tried[-1]
+
+    assert [read() for _ in range(5)] == [True, True, True, False, False]
+    assert not read(same=99) and read(same=99, still=True), "没试过的结果，停稳后不能直接拿来用"
+    pipe._rows_fails = {k: (n, last - 11) for k, (n, last) in pipe._rows_fails.items()}
+    assert [read(), read()] == [True, False]
+    ocr.ok = True
+    assert [read(still=True), read(), read()] == [True, True, True]
 
 
 FRAME = np.arange(300 * 300 * 3, dtype=np.uint32).reshape(300, 300, 3).astype(np.uint8)

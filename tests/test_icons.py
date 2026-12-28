@@ -1,6 +1,6 @@
 """图标识别的测试：用画出来的假图标和假截图，不需要 Windows。
 
-运行：python -m tests.test_icons
+运行：python -m pytest tests/test_icons.py
 """
 
 import json
@@ -10,6 +10,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from glance import icons
 from glance.backends import Frame
@@ -18,6 +19,12 @@ from glance.icon_tools import test as icon_test
 from glance.pipeline import Pipeline, RateControl, WinApi
 from glance.selection import DENY, Selection
 from glance.windows import Window, app_at
+
+
+@pytest.fixture(autouse=True)
+def enough_time(monkeypatch):
+    """电脑忙的时候 20 毫秒不够找完，图标就「没找到」了：除了测超时的那个，别的测试不限时间。"""
+    monkeypatch.setattr(icons, "BUDGET", 60.0)
 
 
 def coin() -> np.ndarray:
@@ -114,7 +121,8 @@ def test_pack_json_options():
         assert len(m.match(img, 1, "game.exe")) == 1
 
 
-def test_budget_counts_timeouts():
+def test_budget_counts_timeouts(monkeypatch):
+    monkeypatch.setattr(icons, "BUDGET", 0.0)
     with tempfile.TemporaryDirectory() as d:
         many = {f"i{n}": coin() for n in range(40)}
         pack = icons.load_pack(make_pack(Path(d), **many))
@@ -191,10 +199,3 @@ def test_pipeline_icon_events():
     assert pipe.stats().icon_timeouts == 0
     plain = Pipeline(Selection(DENY, []), [Backend()], monitor, [(1, monitor)], NoOCR, lambda e: None, win=win)
     assert not any(t.name == "icons" for t in plain._threads) and plain.stats().to_dict().get("icon_ms") is None
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("通过", name)

@@ -465,6 +465,33 @@ def test_verify():
     assert p.verify("蓝牙", state="on").startswith("'蓝牙' [on]: yes")
 
 
+def test_verify_forgets_switches_of_the_last_page():
+    p, ctx, _ = make()
+    p.on_event({"type": "focus", "app": "msedge.exe", "title": "B", "screen": 1, "ts": T0 - 30})
+    box = {"type": "uia", "app": "msedge.exe", "role": "check_box", "name": "提醒我", "state": "on", "bbox": [0, 0, 10, 10], "ts": T0 - 9}
+    ctx.events = [box, {"type": "controls", "app": "msedge.exe", "controls": [{"name": "提醒我", "state": "on"}], "ts": T0 - 9}]
+    assert p.verify("提醒我", state="on").startswith("'提醒我' [on]: yes")
+    ctx.events.append({"type": "controls", "app": "msedge.exe", "controls": [], "ts": T0 - 5})
+    assert p.verify("提醒我", state="on").startswith("'提醒我' [on]: no (not found)")
+
+
+def test_hidden_text_is_not_said_to_be_missing():
+    """隐私模式遮住了验证码：问「482913 在不在」不能说不在。"""
+    p, _, ocr = make()
+    code = [Line("您的验证码是482913，5分钟内有效。", 10, 20, 300, 40)]
+    ocr.read = lambda img: list(code)
+    for text in ("760254", "Tide-Lamp"):
+        for gone in (False, True):
+            out = p.verify(text, gone=gone)
+            assert ": unsure (not found)" in out and "privacy mode" in out and "482913" not in out, out
+    assert "privacy mode" in p.read_screen("760254")
+    assert "unsure" in p.call("verify", {"text": "482913"}) and "482913" not in p.call("verify", {"text": "482913"})
+    assert p.verify("图书馆永久关闭").startswith("'图书馆永久关闭': no (not found)")  # 普通的话不会被遮，照常回答
+    assert p.verify("5分钟").startswith("'5分钟': yes")
+    code[:] = [Line("保存", 10, 20, 50, 40)]
+    assert p.verify("760254").startswith("'760254': no (not found)") and "privacy" not in p.read_screen("760254")
+
+
 class FakeObjects:
     """假的 builtin:objects：裁图里固定的一个框。"""
 

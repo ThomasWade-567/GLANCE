@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<!-- 视频放在 eval/videos/（不进仓库），都来自 Wikimedia Commons：
+  Cat reacting to a fish tank.webm，作者 Danmation，CC BY 3.0，https://commons.wikimedia.org/wiki/File:Cat_reacting_to_a_fish_tank.webm
+  Dog Fetches Hero2 Stick From River.webm，作者 idioterna，CC BY 3.0，https://commons.wikimedia.org/wiki/File:Dog_Fetches_Hero2_Stick_From_River.webm
+  A grazing horse at the Écomusée de la Bintinais.webm，作者 Seb35，CC0，https://commons.wikimedia.org/wiki/File:A_grazing_horse_at_the_Écomusée_de_la_Bintinais.webm
+  Moccamaster coffee maker.webm，作者 Erik Pålsson（Sounds of Changes），CC BY 3.0，https://commons.wikimedia.org/wiki/File:Moccamaster_coffee_maker.webm
+  只截取了其中几秒，没有改画面。狗的视频开头有看得清的人脸，换时间前先看一遍。 -->
+<meta charset="utf-8">
+<title>考题二十七</title>
+<link rel="stylesheet" href="common.css">
+<script src="common.js"></script>
+<body>
+<script>
+  playlist([
+    ["Cat reacting to a fish tank.webm", 18, 12],
+    ["Dog Fetches Hero2 Stick From River.webm", 14, 9],
+    ["A grazing horse at the Écomusée de la Bintinais.webm", 12, 12],
+    ["Moccamaster coffee maker.webm", 110, 12],
+  ]);
+</script>
+<script type="application/json" id="answers">
+{
+  "objects": [
+    {"from": 0, "to": 12, "has": ["cat", "fish"], "maybe": ["fish tank", "aquarium", "plant", "stone", "cabinet", "drawer", "refrigerator", "kitchen", "bottle"]},
+    {"from": 12, "to": 21, "has": ["dog"], "maybe": ["stick", "tree", "river", "water", "grass", "bear"]},
+    {"from": 21, "to": 33, "has": ["horse"], "maybe": ["fence", "tree", "grass", "flower", "bush", "barn", "shed", "house"]},
+    {"from": 33, "to": 45, "has": ["coffee maker"], "maybe": ["sink", "bottle", "sponge", "window", "faucet", "coffee pot", "pitcher", "kettle", "blender", "refrigerator", "flower pot", "picture frame", "scissors"]}
+  ],
+  "things": [
+    {"from": 0, "to": 12, "what": "黑白猫隔着鱼缸看鱼"},
+    {"from": 12, "to": 21, "what": "黑狗叼着木棍从河里上岸"},
+    {"from": 21, "to": 33, "what": "棕色的马在草地上吃草"},
+    {"from": 33, "to": 45, "what": "厨房台面上的黄色咖啡机正在煮咖啡"}
+  ],
+  "happened": [
+    {"at": 12, "what": "画面从猫和鱼缸换到叼木棍的狗"},
+    {"at": 21, "what": "画面换到吃草的马"},
+    {"at": 33, "what": "画面换到咖啡机"}
+  ]
+}
+</script>

@@ -75,10 +75,14 @@ def file_retry(action):
 
 def save(sel: Selection, path: Path = CONFIG_PATH) -> None:
     """只更新 mode、apps 和 monitor，配置文件里的其他设置原样保留。"""
+    from . import logstore
+
     data = read_config(path)
+    before = dict(data)
     if data.get("mode", DENY) != sel.mode:  # 换了模式：原来那个模式的名单记到旁边，屏蔽名单不会丢（见 gui.app_lists）
         data["other_apps"] = data.get("apps", [])
     data.update(mode=sel.mode, apps=sorted({a.lower() for a in sel.apps}), monitor=sel.monitor)
+    logstore.first_setup(before, data)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 

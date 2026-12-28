@@ -15,6 +15,7 @@ from pathlib import Path
 from glance import gui, i18n, selection
 from glance.__main__ import max_fps
 from glance.mcp import McpPlugin
+from glance.objects import ObjectsPlugin
 from glance.plugins import DEFAULT_PLUGINS
 from glance.selection import ALLOW, DENY
 
@@ -83,6 +84,18 @@ def test_push_switch_keeps_tuning_and_ai_access():
     assert gui.feature_on(config, gui.PUSH) and not gui.feature_on(config, "mcp")
     gui.set_feature(config, gui.PUSH, False)
     assert not McpPlugin(config["plugins"][0]["options"], Path("x")).push_state
+
+
+def test_second_look_switch_keeps_settings_and_object_recognition():
+    config = {"plugins": []}
+    assert not gui.feature_on(config, gui.SECOND)
+    gui.set_feature(config, gui.SECOND, True)
+    assert gui.feature_on(config, gui.SECOND) and not gui.feature_on(config, "objects")
+    config["plugins"][0]["options"] = {"tiles": 1, "second_look": {"need_mb": 5000}}
+    gui.set_feature(config, gui.SECOND, False)
+    assert not gui.feature_on(config, gui.SECOND) and ObjectsPlugin(config["plugins"][0]["options"], start_thread=False).second is None
+    gui.set_feature(config, gui.SECOND, True)
+    assert config["plugins"][0]["options"]["tiles"] == 1 and ObjectsPlugin(config["plugins"][0]["options"], start_thread=False).second.need == 5000
 
 
 def test_to_front_does_not_stay_on_top():
@@ -229,7 +242,7 @@ def test_options():
         api = gui.Api(e, path)
         s = api.state()["settings"]
         assert s == {"on_close": "tray", "theme": "system", "check_updates": True, "language": "auto", "max_fps": 60,
-                     "look_back": 30, "autostart": False}  # 写错的 theme 当作默认
+                     "look_back": 30, "text_mode": None, "log_days": 0, "autostart": False}  # 写错的 theme 当作默认
         api.set_option("theme", "dark")
         api.set_option("max_fps", 30)
         s = api.set_option("look_back", 0)

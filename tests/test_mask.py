@@ -6,6 +6,7 @@
 
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -287,7 +288,8 @@ def test_mcp_fresh_ocr():
     out = p.read_screen()
     assert HIDDEN in out and CODE not in out, out
     assert CODE not in p.read_screen(contains="4829").split("\n", 1)[-1]
-    assert "no (not found)" in p.verify(CODE)
+    out = p.verify(CODE)  # 遮住了，说不准在不在；也不能把码写出来
+    assert "unsure (not found)" in out and CODE not in out.split("\n", 1)[1]
     assert HIDDEN in mcp.TAGS
 
 
@@ -301,3 +303,74 @@ def test_scene_and_ask_answers():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# ---- 验证码换成新的，只重读变了的那一小块 ----
+
+def reread(part, left=80, width=60, height=40, first="您的验证码是 482913 请勿泄露"):
+    """整行读过一次以后，一小块变了，那块读到 part（占满整块）。返回之后报出来的字。"""
+    import dataclasses
+
+    import numpy as np
+
+    from glance.pipeline import Region
+    from glance.selection import DENY, Selection
+    from tests.test_pipeline import EDITOR, FakeBackend, fake_win, make
+
+    mask_module._known.clear()
+    window, ocr = dataclasses.replace(EDITOR, rect=(0, 0, 200, 100)), SimpleNamespace(lines=[])
+    ocr.read = lambda img: [dataclasses.replace(n) for n in ocr.lines]
+    pipe = make([FakeBackend()], Selection(DENY, []), lambda: ocr, lambda e: None, fake_win([window]))
+
+    def read(line, l, t, w, h):
+        ocr.lines = [line]
+        out = pipe._read_region(ocr, Region(1, np.full((h, w, 3), l, np.uint8), l, t, [window], None, time.time(), still=True, frame_w=200))
+        for e in out:
+            x, y, bw, bh = e.bbox
+            pipe.masked.note(e.text, (x, y, x + bw, y + bh))
+        return [e.text for e in out]
+
+    before = read(Line(first, 10, 40, 190, 60, score=0.99), 0, 0, 200, 100)
+    assert len(before) == 1
+    return read(part, left, 30, width, height)
+
+
+def test_new_code_read_without_its_label_is_not_reported():
+    assert reread(Line("593021 请勿", 0, 10, 60, 30, score=0.99)) == []  # 被切断的半行
+    assert reread(Line("s595243ar", 0, 10, 60, 30, score=0.99)) == []
+    assert reread(Line("593021 请勿", 10, 10, 50, 30, score=0.99)) == []  # 没切断，但这里遮过验证码
+    assert reread(Line("X7K2P 请勿", 10, 10, 50, 30, score=0.99)) == []
+    assert reread(Line("593021 请勿", 10, 10, 50, 30, score=0.99), first="您好 482913 请勿泄露这个号") == ["593021 请勿"]
+
+
+def test_other_text_in_that_place_is_still_reported():
+    assert reread(Line("登录成功", 10, 10, 50, 30, score=0.99)) == ["登录成功"]
+    assert reread(Line("还剩 5 秒", 10, 10, 50, 30, score=0.99)) == ["还剩 5 秒"]
+    assert reread(Line("¥1,250", 10, 10, 50, 30, score=0.99)) == ["¥1,250"]
+    assert reread(Line("订单 12345 已发货", 10, 10, 190, 30, score=0.99), left=0, width=200) == []  # 遮过的地方，宁可少报
+
+
+def test_letters_and_digits_alone_on_a_line():
+    """验证码单独一行时整行都遮掉、不报；换成新的也不能报。"""
+    mask_module._known.clear()
+    lines = [Line("您的验证码", 10, 10, 90, 30), Line("X7K2PQ", 10, 40, 80, 60)]
+    places = mask_module.Places()
+    for n in mask_lines(lines):
+        places.note(n.text, (n.left, n.top, n.right, n.bottom))
+    assert lines[1].text == HIDDEN
+    assert places.risky("M4RT8W", (10, 40, 80, 60), False, True) and places.risky("KQWXZ", (10, 40, 80, 60), False, True)
+    assert places.risky("4RT8W 请", (10, 80, 80, 100), True, True) and not places.risky("README", (10, 80, 80, 100), True, True)
+    assert not places.risky("M4RT8W", (10, 80, 80, 100), False, True)
+    assert not places.risky("M4RT8W", (10, 40, 80, 60), False, False)  # 一大片一起读的，说明也在里面，遮得住
+    places.note("登录成功", (10, 40, 80, 60))
+    assert not places.risky("M4RT8W", (10, 40, 80, 60), False, True)
+    places.note(f"Your verification code {HIDDEN}", (10, 10, 200, 60))  # 两行拼成的一段
+    places.note("Your verif", (10, 10, 100, 30))
+    assert places.risky("M4RT8W", (10, 40, 80, 60), False, True)
+
+
+def test_code_followed_by_a_unit_is_still_a_code():
+    """旁边的小图标可能被读成「个」「次」：带单位的数字会报，说明附近的仍要遮。"""
+    for label, value in [("短信验证码", "482913 个"), ("安全码", "1083次"), ("CVV", "695 张")]:
+        assert mask_boxes([(label, (0, 0, 100, 20)), (value, (0, 30, 100, 50))])[1] == HIDDEN
+    assert mask_boxes([("第三季度", (0, 0, 100, 20)), ("310 辆", (0, 30, 100, 50))])[1] == "310 辆"

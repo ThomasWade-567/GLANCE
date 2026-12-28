@@ -6,12 +6,12 @@
 
 省 CPU 的设置（glance-config.json，见 settings()）：
 - "ocr_threads"：OCR 最多用几个 CPU 核，默认 4；0 = 不限（v0.3 的做法，占满所有核）
-- "ocr_cls"：要不要先判断文字方向（倒着的字）；屏幕上的字基本是正的，可以关
+- "ocr_cls"：要不要先判断文字方向（倒着的字），默认不判断：屏幕上的字基本是正的，花字体的短数字反而常被误判成倒的（97.6% 读成 %926）
 - "ocr_min_side"：找文字位置前，把区域放大到短边至少这么多像素（RapidOCR 默认 736）。
   变化区域常常是又扁又长的一条（比如一行字），放大到 736 会变成几千像素宽，最慢的就是这一步。
   默认 0 = 不放大（太大的图照样缩小到 2000 以内）；写 736 就是 v0.3 的做法
 默认值是 2026-12-18 在一台测试电脑（28 核）上用 12 张中英文截图测出来的（glance bench --ocr）：
-CPU 时间少 76%~84%，认出的字和 v0.3 一样（中文小字反而更准）。关掉 ocr_cls 几乎不再省时间，所以默认仍然开着。
+CPU 时间少 76%~84%，认出的字和 v0.3 一样（中文小字反而更准）。
 - "ocr"："full"（默认，整屏变化区域都识别）/ "rules"（只做规则包里的 ocr 规则）/ "off"（完全不做 OCR）
 - "ocr_reread"：置信度低于这个值的行，从原图裁出来放大 2 倍再认一次，取把握高的那次（默认 0.8；0 = 不重读）。
   每次识别最多重读 REREAD_MAX 行（每行只做识别、不找文字，几毫秒）。
@@ -19,15 +19,17 @@ CPU 时间少 76%~84%，认出的字和 v0.3 一样（中文小字反而更准�
 - "ocr_confirm"：一行字要连续几轮都看到才报（默认 2；1 = 不确认，读到就报）。逻辑在 confirm.py。
 """
 
+import copy
 import logging
+import unicodedata
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
-from . import gpu
+from . import gpu, ocr_fast
 from .i18n import tr
-from .layout import Line, merge_lines
+from .layout import MAX_HOLE, Line, broken_rows, merge_lines
 
 # OCR 有时会把挨得近的两段文字（比如相邻两个桌面图标的名字）当成一行。
 # 同一行里两个字/词之间的空隙超过行高的这么多倍，就拆成两段。
@@ -49,6 +51,17 @@ REREAD_GAIN = 0.1  # 重读后把握至少高这么多才换字
 REREAD_MAX = 5  # 每次识别最多重读这么多行（控制耗时）
 REREAD_SCALE = 2  # 重读时放大几倍
 REREAD_PAD = 0.2  # 裁的时候四周多留行高的这么多倍，免得切掉笔画
+ROWS_MAX = 60  # 每次最多整行重读这么多行
+ROWS_TRY = 5  # 先试这么多行
+ROWS_MIN = 3  # 至少这么多行是等宽字体，才采用
+MIN_ROW = 10  # 行比这么多像素还矮，认不准
+ROW_TALLER = 0.1  # 报出来的框上下各加行距的这么多倍
+SAME_PITCH = 0.05  # 同一片等宽字，各行量出来的字宽相差不到这么多
+ROW_SCORE = 0.85  # 整行重读至少要有这么高的把握
+ROW_KEEPS = 0.9  # 整行读到的字不能比碎片加起来少太多
+INK = 60  # 和底色的亮度差超过这么多，算有字
+EVEN = 0.15  # 等宽字体：每个字离均匀排开的位置平均差多少个字宽。实测等宽的不超过 0.13，菜单、句子 0.18 以上
+EVEN_LETTERS = 8  # 普通字体里数字也一样宽，所以至少要有这么多个字母才看得出
 DEFAULT_CONFIRM = 2
 
 
@@ -57,7 +70,7 @@ class Settings:
     """OCR 的设置。V03 是 v0.3 的设置（bench 拿它做对比）。"""
 
     threads: int | None = DEFAULT_THREADS  # None = 不限
-    cls: bool = True  # 先判断文字方向
+    cls: bool = False  # 先判断文字方向
     mode: str = "full"
     min_side: int = 0  # 找文字前把短边放大到至少这么多像素；0 = 不放大
     reread: float = DEFAULT_REREAD  # 置信度低于这个的行放大重读；0 = 不重读
@@ -136,11 +149,15 @@ def _patch_rapidocr() -> bool:
         return opts
 
     def init(self, cfg):
+        if cfg.engine_cfg.get("use_dml") and not ocr_fast.on_gpu(cfg):
+            cfg = copy.deepcopy(cfg)
+            cfg.engine_cfg.use_dml = False
         with gpu.LOCK:
             create(self, cfg)
             if cfg.engine_cfg.get("use_dml") and gpu.DML not in self.session.get_providers():
                 log.warning(tr("识别文字没能用上显卡，这次用 CPU", "Could not read text on the GPU, using the CPU this time"))
             self.session = gpu.guard(self.session)
+            ocr_fast.speed_up(self)
 
     options.no_spinning = True
     OrtInferSession._init_sess_opts = staticmethod(options)
@@ -151,6 +168,8 @@ def _patch_rapidocr() -> bool:
 
 
 class OCR:
+    rows_ok: bool | None = None  # 上一次 read 里整行重读成没成；None = 没试
+
     def __init__(self, min_score: float = 0.5, threads: int | None = None, cls: bool = True,
                  min_side: int = DEFAULT_MIN_SIDE, reread: float = 0.0, device: str = "cpu"):
         from rapidocr import RapidOCR  # 加载较慢，放到这里
@@ -192,9 +211,10 @@ class OCR:
             self._engine = self._make()
             return self._engine(img, **options)
 
-    def read(self, img: np.ndarray) -> list[Line]:
+    def read(self, img: np.ndarray, rows: bool = True) -> list[Line]:
         """返回识别到的文字行（含位置，坐标相对于 img 左上角）。
-        已去掉置信度太低的行。"""
+        已去掉置信度太低的行。rows=False：不试整行重读。"""
+        self.rows_ok = None
         # RapidOCR 会记住上次调用传的开关，所以每次都写全
         result = self._run(img, use_det=True, use_cls=self.cls, use_rec=True, return_word_box=True)
         if not result.txts:
@@ -208,8 +228,83 @@ class OCR:
                 line.score = round(float(score), 3)
                 lines.append(line)
         if self.reread > 0:
+            if rows:
+                lines = self._whole_rows(img, lines)
             self._reread(img, lines)
         return lines
+
+    def _whole_rows(self, img: np.ndarray, lines: list[Line]) -> list[Line]:
+        """终端、代码这种行挨着行的等宽字，「找文字」常把一行切得很碎，还会漏掉单个字母；「认字」拿到一整行却读得对。
+        所以没拼成整行的，按行裁出来再认一次：真是等宽字体，才用它换掉那些碎的（菜单、表格不能拼成一句）。"""
+        h, w = img.shape[:2]
+        crops = []  # (左, 上, 右, 下, 碎片)
+        for left, top, right, bottom, pieces in broken_rows(lines)[:ROWS_MAX]:
+            t, b = max(top, 0), min(bottom, h)
+            if b - t < MIN_ROW:
+                continue
+            l, r = _ink(img[t:b], max(left - 2, 0), min(right + 2, w), MAX_HOLE * (b - t))  # 「找文字」有时整段都没找到，所以看像素，一直读到空白为止
+            if r - l >= 2 * (b - t) and not any(c[1] == t and c[0] <= l and c[2] >= r for c in crops):
+                crops.append((l, t, r, b, pieces))
+        if len(crops) < ROWS_MIN:
+            return lines
+        self.rows_ok = False
+        # 先试均匀挑出来的几行，都不是等宽字体（菜单、表格）就算了
+        trial = crops[::max(len(crops) // ROWS_TRY, 1)][:ROWS_TRY]
+        rest = [c for c in crops if not any(c is d for d in trial)]
+        found, other = self._mono_rows(img, trial)
+        if len(found) <= other:
+            return lines
+        more, no = self._mono_rows(img, rest)
+        found, other = found + more, other + no
+        # 普通字体里偶尔也有几行碰巧排得匀：要多数行都是，而且字宽一样
+        usual = sorted(f.pitch for f in found)[len(found) // 2]
+        found = [f for f in found if abs(f.pitch - usual) <= SAME_PITCH * usual]
+        if len(found) < ROWS_MIN or len(found) <= other:
+            return lines
+
+        self.rows_ok = True
+
+        def replaced(p):  # 一多半落在重读过的行里（可以跨两行）
+            return sum(max(min(p.bottom, f.bottom) - max(p.top, f.top), 0) for f in found
+                       if f.left <= (p.left + p.right) / 2 <= f.right) > 0.6 * p.height
+
+        lines = [p for p in lines if not replaced(p)]
+        for f in found:  # 和 OCR 平时给的框差不多高：两次确认按框高判断滚动后是不是同一行
+            more = round(ROW_TALLER * f.height)
+            f.top, f.bottom = max(f.top - more, 0), min(f.bottom + more, h)
+        return lines + found
+
+    def _mono_rows(self, img: np.ndarray, crops: list) -> tuple[list[Line], int]:
+        """认这几行。返回 (等宽字体的行, 看得出不是等宽字体的有几行)。"""
+        found, other = [], 0
+        for (l, t, r, b, pieces), (text, score, info) in zip(crops, self._recognize([img[t:b, l:r].copy() for l, t, r, b, _ in crops])):
+            if info is None or score < ROW_SCORE:
+                continue
+            if text.startswith("_") and not pieces.startswith("_"):  # 下一行的色块蹭进来一点，像下划线
+                text, cut = text.lstrip("_"), len(text) - len(text.lstrip("_"))
+            else:
+                cut = 0
+            if _chars(text) < ROW_KEEPS * _chars(pieces) or text.count("_") < pieces.count("_"):
+                continue
+            pitch = even_pitch(text, [c for cols in info.word_cols for c in cols][cut:]) * (r - l) / info.line_txt_len
+            if pitch:
+                found.append(Line(text.strip(), l, t, r, b, round(score, 3), pitch=pitch))
+            elif sum(ch.isalpha() for ch in text) >= EVEN_LETTERS:
+                other += 1
+        return found, other
+
+    def _recognize(self, crops: list) -> list:
+        """只认字，一批一起认（一行行认，显卡上也要好几秒）。返回 [(文字, 把握, 每个字的位置)]；出错就当没读到，不能让 Glance 停下来。"""
+        nothing = [("", 0.0, None)] * len(crops)
+        if not crops:
+            return []
+        try:
+            self._engine.return_word_box = True
+            result = self._engine.recognize_txt(crops)
+            return [(str(t), float(s), i) for t, s, i in zip(result.txts, result.scores, result.word_results)]
+        except Exception as e:
+            log.warning(tr("整行重读出错，这次不重读：%s", "Reading whole rows failed, skipped this time: %s"), e)
+            return nothing
 
     def _reread(self, img: np.ndarray, lines: list[Line]) -> None:
         """把握不高的行（低于 self.reread）从原图裁出来放大 REREAD_SCALE 倍，只做识别再认一次。
@@ -248,6 +343,41 @@ class OCR:
             return "", None
         scores = [l.score for l in found if l.score is not None]
         return " ".join(l.text for l in found), (round(min(scores), 3) if scores else None)
+
+
+def _chars(text: str) -> int:
+    return sum(not ch.isspace() for ch in text)
+
+
+def _ink(row: np.ndarray, left: int, right: int, hole: int) -> tuple[int, int]:
+    """把 [left, right) 往两边延长到这一行字的尽头：中间的空白不超过 hole 就接着往外。两头各留 2 像素。"""
+    paper = np.median(row.reshape(-1, row.shape[2]), axis=0).astype(np.uint8)
+    cols = np.flatnonzero((cv2.absdiff(row, np.full_like(row, paper)) > INK).any(axis=(0, 2)))
+    for c in cols[cols >= right]:
+        if c - right > hole:
+            break
+        right = int(c) + 1
+    for c in cols[cols < left][::-1]:
+        if left - c > hole:
+            break
+        left = int(c)
+    inside = cols[(cols >= left) & (cols < right)]  # OCR 的框比字宽，收到贴着字
+    return (max(int(inside[0]) - 2, 0), min(int(inside[-1]) + 3, row.shape[1])) if len(inside) else (left, right)
+
+
+def even_pitch(text: str, cols: list) -> float:
+    """等宽字体：返回每个字占多宽（和 cols 同一个单位）；不是返回 0。cols：每个字（不含空格）的横向位置。汉字占两格。"""
+    at, x = [], 0
+    for ch in text:
+        wide = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+        if not ch.isspace():
+            at.append(x + wide / 2)
+        x += wide
+    if len(at) != len(cols) or sum(ch.isalpha() for ch in text) < EVEN_LETTERS:
+        return 0.0
+    slope, start = np.polyfit(at, cols, 1)
+    off = np.sqrt(np.mean((np.asarray(cols) - slope * np.asarray(at) - start) ** 2))
+    return float(slope) if off <= EVEN * slope else 0.0
 
 
 def _worth_reread(text: str) -> bool:

@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, backends, builtin_plugins, features, i18n, icons, ocr, perf, plugins, rules, selection, tags, uia
+from . import __version__, backends, builtin_plugins, features, i18n, icons, logstore, mask, ocr, perf, plugins, rules, selection, tags, uia
 from .events import Emitter, LifecycleEvent
 from .eventlayer import EventLayer
 from .i18n import tr
@@ -115,7 +115,9 @@ def main() -> None:
 
         return wait_main(sys.argv[2:])
     try:
-        i18n.setup(selection.read_config())
+        config = selection.read_config()
+        i18n.setup(config)
+        mask.setup(config)
     except (ValueError, OSError) as e:  # 配置文件坏了：用默认语言，后面读配置时会再报具体错误
         print(e)
     if sys.argv[1:2] == ["replay"]:  # glance replay <file.jsonl>：不截屏，回放录下的事件
@@ -212,7 +214,11 @@ def main() -> None:
     args.max_fps = max_fps(config, args.max_fps)
     print(tr("满载档：认东西更勤，更占显卡", "Full power: looks for objects more often, more GPU load") if level == "full"
           else tr("日常档：少占电脑（满载档用 start-full.bat 或 --power full）", "Everyday mode: light on the PC (full power: start-full.bat or --power full)"))
+    print(tr("完整模式：什么都不遮，验证码、密码和卡号会原样写进记录、给 AI 看到", "Full mode: nothing is masked; codes, passwords and card numbers go to the log and the AI as they are") if not mask.masking()
+          else tr('隐私模式（开发中）：遮住验证码、密码和卡号，字可能读不完整。想读全，在配置里写 "text_mode": "full"',
+                  'Privacy mode (in development): codes, passwords and card numbers are masked, and some text may be left out. To read everything, put "text_mode": "full" in the config'))
     ocr_set = ocr.settings(config)
+    log_set = logstore.settings(config)
     layer = EventLayer.from_config(config)
     uia_set = uia.settings(config)
     tagger = tags.Tagger.from_config(config)
@@ -241,7 +247,8 @@ def main() -> None:
     if features.allowed(config) and any(e.name == "builtin:mcp" and e.enabled for e in entries):
         auto = features.AutoFeatures({"uia": uia_set.enabled, **{n: any(e.name == f"builtin:{n}" and e.enabled for e in entries)
                                                                  for n in ("objects", "motion")}})
-    builtins = builtin_plugins.factories(Path(args.log_dir), datetime.now(), full=level == "full", features=auto, shared=shared)
+    builtins = builtin_plugins.factories(Path(args.log_dir), datetime.now(), full=level == "full", features=auto, shared=shared,
+                                          daily_logs=bool(log_set.days))
     if args.gui_child:  # 没有黑窗口，不用打印
         entries = [e for e in entries if e.name != "builtin:console"]
     dispatcher.load(dirs, entries, builtins)
@@ -283,7 +290,7 @@ def main() -> None:
     pipe = Pipeline(sel, sources, monitor, screen_list, lambda: ocr.OCR.from_settings(ocr_set), emit, rate=rate,
                     focus_title=focus_title, ocr_workers=workers, icons=matcher,
                     frame_changes=dispatcher.wants_type("frame_change"), rules=engine, full_ocr=ocr_set.mode == "full",
-                    uia=reader, ocr_confirm=ocr_set.confirm, tagger=tagger,
+                    uia=reader, ocr_confirm=ocr_set.confirm, tagger=tagger, trends=config.get("trends", True) is not False,
                     overlay_grabbers=backends.make_sources(True)[0] if sel.mode == selection.DENY and sel.apps else None)
     pipe.uia_on = reader is not None and uia_set.enabled
     dispatcher.grabber = pipe.grab
@@ -324,6 +331,8 @@ def main() -> None:
     meter = perf.Meter()
     perf_path = Path(args.log_dir) / f"{perf.PREFIX}{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     perf_path.parent.mkdir(parents=True, exist_ok=True)
+    logstore.clean_in_background(Path(args.log_dir), log_set, lambda: [perf_path] + [
+        r.module.path for r in dispatcher.runners if isinstance(r.module, builtin_plugins.LogFile)])
     try:
         next_stats = time.monotonic() + STATS_EVERY
         while True:

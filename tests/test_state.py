@@ -83,6 +83,17 @@ def test_state_line_lists_controls():
     assert "text: Add device (disabled)" in line, line
 
 
+def test_controls_of_the_last_page_are_dropped():
+    focus = {"app": "msedge.exe", "title": "Page"}
+    seen = [{"type": "controls", "app": "msedge.exe", "controls": [{"name": "Remind me", "state": "on"}, {"name": "Dark", "state": "off"}], "ts": T0 - 40},
+            uia_ev("Remind me", "on", T0 - 40, role="check_box", app="msedge.exe"), uia_ev("Dark", "off", T0 - 40, app="msedge.exe")]
+    assert "controls (uia): Remind me [on], Dark [off]" in state_line(Ctx(seen), focus, None)
+    left = {"type": "controls", "app": "msedge.exe", "controls": [{"name": "Dark", "state": "off"}], "ts": T0 - 20}
+    line = state_line(Ctx([*seen, left]), focus, None)
+    assert "controls (uia): Dark [off]" in line and "Remind" not in line, line
+    assert "controls" not in state_line(Ctx([*seen, left | {"controls": []}]), focus, None)  # 都不在了，或者不再读了
+
+
 def test_push_control_flip():
     w = StateWatch(settle_s=2, min_gap_s=5)
     w.feed({"type": "focus", "app": "SystemSettings.exe", "title": "Settings", "ts": T0})

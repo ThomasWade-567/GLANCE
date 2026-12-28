@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>考题二十六</title>
+<link rel="stylesheet" href="common.css">
+<script src="common.js"></script>
+<style>
+  math { font-size: 5rem; display: inline math; }
+  #shape svg { height: 70rem; font-size: 3px; }
+  #slides { background: #14304f; color: #fff; padding: 12rem 16rem; }
+  #slides h1 { font-size: 6rem; } #slides li { font-size: 3.5rem; line-height: 2; }
+  .msg { width: fit-content; max-width: 70rem; background: #eef1f4; border-radius: 1.5rem; padding: 1rem 2.5rem; margin: 1.5rem 0; visibility: hidden; }
+  .msg.me { margin-left: auto; background: #cfe8d5; }
+  .msg b { display: block; font-size: 1.5rem; color: #57606a; }
+</style>
+<div class="scene" id="formula">
+  <h1>一元二次方程的求根公式</h1>
+  <math><mi>x</mi><mo>=</mo><mfrac><mrow><mo>−</mo><mi>b</mi><mo>±</mo><msqrt><msup><mi>b</mi><mn>2</mn></msup><mo>−</mo><mn>4</mn><mi>a</mi><mi>c</mi></msqrt></mrow><mrow><mn>2</mn><mi>a</mi></mrow></mfrac></math>
+  <p>根号里的数小于零时，没有实数解。</p>
+</div>
+<div class="scene" id="shape">
+  <h1>直角三角形的三条边</h1>
+  <svg viewBox="0 0 110 70"><path d="M20 55V15H20L75 55Z" fill="#e8f0fe" stroke="#1a73e8" stroke-width=".6"/><path d="M20 51H24V55" fill="none" stroke="#333" stroke-width=".4"/>
+    <text x="16" y="14">A</text><text x="15" y="59">B</text><text x="77" y="59">C</text><text x="4" y="36">3 厘米</text><text x="42" y="61">4 厘米</text><text x="50" y="32">5 厘米</text></svg>
+</div>
+<div class="scene" id="slides"><h1 id="st">海龟怎样找到回家的路</h1><ul id="sl"><li>它们能感觉到地球的磁场</li><li>每片海滩的磁场都不一样</li></ul></div>
+<div class="scene" id="chat">
+  <h1>读书小组</h1>
+  <div class="msg" id="m1"><b>周小满</b>这周的书大家读完了吗？</div>
+  <div class="msg" id="m2"><b>陈一舟</b>还差最后两章，明天读完。</div>
+  <div class="msg me" id="m3"><b>我</b>那我们改到星期五晚上聊吧。</div>
+</div>
+<script>
+  show(0, "formula"); show(11, "shape"); show(22, "slides"); show(33, "chat");
+  at(28, () => { say("st", "我们可以做些什么"); $("sl").innerHTML = "<li>晚上关掉海边的灯</li><li>不要把塑料袋留在沙滩上</li>"; });
+  [["m1", 34], ["m2", 37], ["m3", 40]].forEach(([id, t]) => at(t, () => { $(id).style.visibility = "visible"; }));
+</script>
+<script type="application/json" id="answers">
+{
+  "text": [
+    {"from": 0, "to": 11, "has": ["一元二次方程的求根公式", "根号里的数小于零时，没有实数解。"]},
+    {"from": 11, "to": 22, "has": ["直角三角形的三条边", "3 厘米", "4 厘米", "5 厘米"]},
+    {"from": 22, "to": 28, "has": ["海龟怎样找到回家的路", "它们能感觉到地球的磁场", "每片海滩的磁场都不一样"]},
+    {"from": 28, "to": 33, "has": ["我们可以做些什么", "晚上关掉海边的灯", "不要把塑料袋留在沙滩上"]},
+    {"from": 34, "to": 45, "has": ["读书小组", "这周的书大家读完了吗？"]},
+    {"from": 37, "to": 45, "has": ["还差最后两章，明天读完。"]},
+    {"from": 40, "to": 45, "has": ["那我们改到星期五晚上聊吧。"]}
+  ],
+  "objects": [{"from": 0, "to": 45, "has": []}],
+  "things": [
+    {"from": 0, "to": 11, "what": "公式 x = (-b ± √(b² - 4ac)) / 2a"},
+    {"from": 11, "to": 22, "what": "直角三角形 ABC，直角在 B"}
+  ],
+  "happened": [
+    {"at": 28, "what": "幻灯片翻页"},
+    {"at": 34, "what": "周小满发来消息"}, {"at": 37, "what": "陈一舟发来消息"}, {"at": 40, "what": "自己发了消息"}
+  ]
+}
+</script>

@@ -15,13 +15,15 @@ from glance.selection import DENY, Selection
 from tests.test_pipeline import EDITOR, FakeBackend, fake_win, make
 
 
-@pytest.mark.parametrize("text", ["53,376", "¥128", "$ 4.99", "3.14159", "15%", "2026/12/23 1:06", "2026-12-23", "1,280元", "= 1,250.5", "12 × 1,024"])
+@pytest.mark.parametrize("text", ["53,376", "¥128", "$ 4.99", "3.14159", "15%", "2026/12/23 1:06", "2026-12-23", "1,280元", "= 1,250.5", "12 × 1,024",
+                                  "120 辆", "5个", "18°C", "25 ℃", "72°F", "36.5度", "35 kg", "512 MB"])
 def test_reported(text):
     assert worth(text, 0.95)
 
 
 @pytest.mark.parametrize("text", ["482913", "482 913", "6222 0212 3456 7890", "138-1234-5678", "123", "00", ":47", "12:34", "03:12 / 10:45",
-                                  "1:06:33", "482913 15%", "...", "", "192.168.1.10"])
+                                  "1:06:33", "482913 15%", "...", "", "192.168.1.10",
+                                  "482913 个", "482 913 个", "4829 1376 个", "59 秒", "144 fps", "5m30", "12 口"])
 def test_not_reported(text):
     assert not worth(text, 0.95)
 

@@ -89,6 +89,136 @@ def test_needs_clear_gain_and_skips_icons():
     assert [l.text for l in make(engine).read(IMG)] == ["23"]
 
 
+PITCH, STEP = 10, 20
+ROWS = ["[1/9] packed box-07 for shelf B, 9 items", "[2/9] packed box-31 for shelf C, 4 items", "[3/9] packed box-55 for shelf A, 7 items"]
+
+
+def pieces(rows, height=30):
+    """「找文字」给出的碎片：框比行距高，单个的「B,」这种没找到。"""
+    out = []
+    for i, row in enumerate(rows):
+        x, middle = 10, 20 + i * STEP
+        for word in row.split(" "):
+            if len(word) > 2:
+                out.append((word, 0.95, box(x, middle - height // 2, x + len(word) * PITCH, middle + height // 2)))
+            x += (len(word) + 1) * PITCH
+    return out
+
+
+class RowEngine(FakeEngine):
+    """整行重读时，按行给出文字和每个字的位置。widths：每个字多宽。"""
+
+    def __init__(self, rows, widths=lambda ch: PITCH, **kw):
+        super().__init__(pieces(rows, **kw))
+        self.rows, self.widths = list(rows), widths
+
+    def recognize_txt(self, crops):
+        self.crops += crops
+        out = []
+        for img in crops:
+            text = next(row for i, row in enumerate(self.rows) if i == img[0, 0, 0])  # 每行的底色是行号
+            x, cols = 0, []
+            for ch in text:
+                if ch != " ":
+                    cols.append(x + self.widths(ch) / 2)
+                x += self.widths(ch)
+            out.append((text, 0.97, SimpleNamespace(word_cols=[cols], line_txt_len=img.shape[1])))
+        return SimpleNamespace(txts=[o[0] for o in out], scores=[o[1] for o in out], word_results=[o[2] for o in out])
+
+
+def rows_image(n=3):
+    img = np.zeros((100, 500, 3), np.uint8)
+    for i in range(n):
+        img[10 + i * STEP:10 + (i + 1) * STEP + 1] = i
+    return img
+
+
+def test_broken_terminal_rows_are_read_whole():
+    engine = RowEngine(ROWS)
+    lines = make(engine).read(rows_image())
+    assert [l.text for l in ocr.merge_lines(lines)] == ROWS
+    assert len(engine.crops) == 3 and all(abs(l.pitch - PITCH) < 0.5 for l in lines)
+
+
+def test_ordinary_font_keeps_its_pieces():
+    engine = RowEngine(ROWS, widths=lambda ch: 4 if ch in "il[]/ 1," else 13)  # 菜单、表格：宽窄随字母变
+    lines = make(engine).read(rows_image())
+    assert [l.text for l in lines] == [p[0] for p in pieces(ROWS)]
+
+
+def test_very_wide_rows():
+    """2560 宽的屏幕上，一行又宽又矮：走 RapidOCR 的完整流程会缩成 0 高而出错，所以要直接交给「认字」。"""
+    rows = [" ".join([r] * 6) for r in ROWS]
+    engine = RowEngine(rows)
+    img = np.zeros((100, 2560, 3), np.uint8)
+    for i in range(3):
+        img[10 + i * STEP:10 + (i + 1) * STEP + 1] = i
+    whole = FakeEngine.__call__
+
+    def only_whole_pictures(self, img, use_det=True, **kw):
+        assert use_det, "整行不能走完整流程"
+        return whole(self, img, use_det, **kw)
+
+    engine.__class__ = type("Strict", (RowEngine,), {"__call__": only_whole_pictures})
+    assert [l.text for l in ocr.merge_lines(make(engine).read(img))] == rows
+    assert engine.crops and all(c.shape[1] > 2000 for c in engine.crops)
+
+
+MENU = ["File Edit Render Window Help", "Modeling Sculpting Shading", "Texture Paint Rendering",
+        "Object Select Add Mesh", "Location Rotation Scale"]
+
+
+def test_one_even_looking_menu_row_is_not_enough():
+    """普通字体的菜单里碰巧有一行排得匀：多数行不匀，就都不拼。"""
+    engine = RowEngine(MENU)
+    normal = engine.recognize_txt
+
+    def recognize_txt(crops):
+        res = normal(crops)
+        for img, words in zip(crops, res.word_results):
+            if img[0, 0, 0] != 0:  # 除第一行外，字有宽有窄
+                words.word_cols[0] = [c + (6 if i % 3 == 0 else -4) for i, c in enumerate(words.word_cols[0])]
+        return res
+
+    engine.recognize_txt = recognize_txt
+    assert [l.text for l in make(engine).read(rows_image(5))] == [p[0] for p in pieces(MENU)]
+    assert engine.crops
+
+
+def test_menu_with_uneven_row_steps_is_not_reread():
+    """菜单分几组、行距有大有小，不像终端：根本不去重读。"""
+    engine = RowEngine(MENU)
+    move = [0, 3, 14, 17, 34]
+    row = {p[0]: i for i, r in enumerate(MENU) for p in pieces([r])}
+    engine.lines = [(t, s, [[x, y + move[row[t]]] for x, y in b]) for t, s, b in engine.lines]
+    assert [l.text for l in make(engine).read(rows_image(5))] == [p[0] for p in pieces(MENU)]
+    assert engine.crops == []
+
+
+def test_failure_keeps_the_pieces():
+    engine = RowEngine(ROWS)
+    engine.recognize_txt = lambda crops: 1 / 0
+    assert [l.text for l in make(engine).read(rows_image())] == [p[0] for p in pieces(ROWS)]
+
+
+def test_stray_underscore_from_the_next_row_is_dropped():
+    engine = RowEngine(["_" + r for r in ROWS])
+    engine.lines = pieces(ROWS)
+    assert [l.text for l in make(engine).read(rows_image())] == ROWS
+
+
+def test_loose_rows_are_not_read_again():
+    engine = RowEngine(ROWS, height=14)  # 行距比框高大得多：普通网页
+    make(engine).read(rows_image())
+    assert engine.crops == []
+
+
+def test_row_reaches_to_the_end_of_the_ink():
+    img = np.full((20, 300, 3), 255, np.uint8)
+    img[5:15, 40:100] = img[5:15, 130:180] = img[5:15, 260:280] = 0
+    assert ocr._ink(img, 50, 90, 40) == (38, 182)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

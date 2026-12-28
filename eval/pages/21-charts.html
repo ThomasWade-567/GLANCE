@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>考题二十一</title>
+<link rel="stylesheet" href="common.css">
+<script src="common.js"></script>
+<style>
+  svg { width: 130rem; height: 75rem; font-size: 2.4px; }
+  text { fill: #1f2328; }
+</style>
+<div class="scene" id="bar"><h1>四个季度卖出的自行车</h1><svg viewBox="0 0 130 75" id="barSvg"></svg></div>
+<div class="scene" id="line"><h1>一周最高气温</h1><svg viewBox="0 0 130 75" id="lineSvg"></svg></div>
+<div class="scene" id="pie"><h1>家庭每月开支</h1><svg viewBox="0 0 130 75" id="pieSvg"></svg></div>
+<div class="scene" id="flow"><h1>退货处理流程</h1><svg viewBox="0 0 130 75" id="flowSvg"></svg></div>
+<script>
+  const text = (x, y, s, more = "") => `<text x="${x}" y="${y}" text-anchor="middle" ${more}>${s}</text>`;
+  addEventListener("DOMContentLoaded", () => {
+    $("barSvg").innerHTML = [["第一季度", 120], ["第二季度", 260], ["第三季度", 310], ["第四季度", 180]].map(([n, v], i) =>
+      `<rect x="${12 + i * 28}" y="${65 - v / 6}" width="16" height="${v / 6}" fill="#4c78a8"/>` + text(20 + i * 28, 63 - v / 6, v + " 辆") + text(20 + i * 28, 70, n)).join("") + `<path d="M6 65H122" stroke="#333" stroke-width=".3"/>`;
+    const days = [["周一", 18], ["周二", 21], ["周三", 25], ["周四", 24], ["周五", 16], ["周六", 14], ["周日", 19]].map(([n, v], i) => [n, v, 12 + i * 17, 75 - v * 2.4]);
+    $("lineSvg").innerHTML = `<polyline points="${days.map(d => d[2] + "," + d[3]).join(" ")}" fill="none" stroke="#e45756" stroke-width=".7"/><path d="M6 65H122" stroke="#333" stroke-width=".3"/>` +
+      days.map(([n, v, x, y]) => `<circle cx="${x}" cy="${y}" r=".9" fill="#e45756"/>` + text(x, y - 3, v + "°C") + text(x, 70, n)).join("");
+    let a = -Math.PI / 2;
+    $("pieSvg").innerHTML = [["房租", 40, "#4c78a8"], ["吃饭", 30, "#f58518"], ["交通", 10, "#54a24b"], ["其他", 20, "#b279a2"]].map(([n, v, c]) => {
+      const b = a + v / 50 * Math.PI, p = (t, r) => (60 + r * Math.cos(t)) + " " + (36 + r * Math.sin(t)), mid = (a + b) / 2;
+      const s = `<path d="M60 36L${p(a, 26)}A26 26 0 0 1 ${p(b, 26)}Z" fill="${c}"/>` + text(60 + 35 * Math.cos(mid), 37 + 32 * Math.sin(mid), `${n} ${v}%`);
+      a = b;
+      return s;
+    }).join("");
+    const box = (x, y, s, c = "#dbeafe") => `<rect x="${x}" y="${y}" width="26" height="9" rx="1" fill="${c}" stroke="#333" stroke-width=".2"/>` + text(x + 13, y + 5.5, s);
+    const arrow = d => `<path d="${d}" fill="none" stroke="#333" stroke-width=".4" marker-end="url(#tip)"/>`;
+    $("flowSvg").innerHTML = `<defs><marker id="tip" viewBox="0 0 6 6" refX="6" refY="3" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L6 3L0 6z"/></marker></defs>` +
+      box(5, 28, "收到退货") + box(47, 28, "检查有没有损坏", "#fef3c7") + box(94, 10, "退还全款") + box(94, 46, "联系客户") +
+      arrow("M31 32.5H47") + arrow("M73 30L94 15") + arrow("M73 35L94 50") + text(80, 18, "没有损坏") + text(80, 50, "有损坏");
+  });
+  show(0, "bar"); show(11, "line"); show(22, "pie"); show(33, "flow");
+</script>
+<script type="application/json" id="answers">
+{
+  "text": [
+    {"from": 0, "to": 11, "has": ["四个季度卖出的自行车", "120 辆", "260 辆", "310 辆", "180 辆", "第一季度", "第二季度", "第三季度", "第四季度"]},
+    {"from": 11, "to": 22, "has": ["一周最高气温", "18°C", "25°C", "14°C", "周一", "周日"]},
+    {"from": 22, "to": 33, "has": ["家庭每月开支", "房租 40%", "吃饭 30%", "交通 10%", "其他 20%"]},
+    {"from": 33, "to": 45, "has": ["退货处理流程", "收到退货", "检查有没有损坏", "没有损坏", "有损坏", "退还全款", "联系客户"]}
+  ],
+  "objects": [{"from": 0, "to": 45, "has": []}],
+  "things": [
+    {"from": 0, "to": 11, "what": "柱状图，第三季度最高，第一季度最低"},
+    {"from": 11, "to": 22, "what": "折线图，周三最高，周六最低"},
+    {"from": 22, "to": 33, "what": "饼图，房租最多，交通最少"},
+    {"from": 33, "to": 45, "what": "流程图：收到退货，检查，没损坏就退全款，有损坏就联系客户"}
+  ]
+}
+</script>

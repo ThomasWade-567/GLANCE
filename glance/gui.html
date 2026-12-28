@@ -82,6 +82,12 @@ section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
 <nav id="nav"></nav>
 <main>
 <p class="note" id="failed" role="alert" style="margin-bottom:18px" hidden></p>
+<section id="choose" hidden>
+  <h1 id="chooseTitle"></h1>
+  <p class="mut" id="chooseHint"></p>
+  <div class="cards" id="modes" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))"></div>
+  <p class="mut small" id="chooseNote"></p>
+</section>
 <section id="home">
   <div class="box" id="hero">
     <svg id="eye" aria-hidden="true" width="104" height="64" viewBox="0 0 104 64" fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></svg>
@@ -285,15 +291,19 @@ function renderFeats() {
       [names.text, t("识别屏幕上的中文和英文。基础功能，不能单独关闭。", "Chinese and English. The core of Glance, always on."), el("span", "mut small", t("始终开启", "Always on"))],
       feature("uia", names.uia, t("直接读取软件界面中的文字和开关状态，比图像识别更准确。资源占用低。", "More exact than reading the picture, and knows if a switch is on or off. Low usage.")),
       feature("objects", names.objects, t("识别画面中的车辆、杯子、键盘等常见物体，结果会标注为推测。资源占用较高，首次开启需联网下载模型。", "Cars, cups, keyboards and other everyday things, marked as a guess. Higher usage; downloads a model the first time.")),
+      feature("second_look", t("物体复核", "Double-check objects"), t("物体识别认出新东西时，由本机的小模型再确认一次，减少认错。需要 NVIDIA 显卡并安装 Ollama，首次开启需联网下载模型。显存充足时才加载，显存紧张时自动退出。需同时开启「物体识别」。", "A small model on this PC checks each newly recognized object, for fewer wrong names. Needs an NVIDIA graphics card and Ollama; downloads a model the first time. Loads only when there is enough graphics memory and steps aside when it runs low. Needs \"Recognize objects\" on.")),
       feature("motion", names.motion, t("用于第一人称游戏，检测角色移动和视角转动。资源占用较高，日常使用建议关闭，滚动网页可能被误判为转动。", "For first-person games: knows if the view moves or turns. Higher usage; turn it off otherwise, scrolling a page looks like turning."))]],
     [t("性能", "Performance"), "", [
       [t("性能模式", "Performance mode"), t("日常档占用较低，适合长时间运行；满载档提高物体识别频率，适合电脑空闲时使用。", "Everyday stays out of the way and is fine to leave on. Full power looks for objects more often, for when the PC is free."), power]]],
     [t("AI 与隐私", "AI and privacy"), t("以下设置仅能由您更改，AI 无法修改。", "Only you can change these. The AI can't."), [
       S.mode === "allow" ? [t("观察的软件", "Watched apps"), t(`仅观察 ${n} 个选中的软件，其他软件的内容不会被读取。`, `Only the ${n} chosen app(s) are read.`), plain(t("前往观察范围", "What to watch"), () => go("watch"))]
         : [t("屏蔽的软件", "Hidden apps"), n ? t(`已屏蔽 ${n} 个软件，其内容不会被读取。`, `${n} app(s) are hidden and never read.`) : t("未屏蔽任何软件。", "No app is hidden."), plain(t("前往观察范围", "What to watch"), () => go("watch"))],
+      ...(S.settings ? [[t("读字模式", "Text mode"), S.settings.text_mode === "full" ? t("完整模式：尽量把字读全，什么都不遮。验证码、密码和卡号会原样给 AI 看到，也会原样写进记录和长期记忆。换回隐私模式后，之前存下的内容还在，可在「设置」中清空。", "Full: reads as much as it can and masks nothing. Codes, passwords and card numbers go to the AI, the log and long-term memory as they are. Going back to privacy mode does not delete what was saved before; you can clear it under Settings.")
+        : t("隐私模式（开发中）：遮住认得出的验证码、密码和卡号。字可能读不完整，也可能有漏遮的。", "Privacy (in development): masks the codes, passwords and card numbers it recognizes. Some text may be left out, and some secrets may be missed."),
+        choice("text_mode", [["full", t("完整", "Full")], ["privacy", t("隐私", "Privacy")]])]] : []),
       feature("mcp", t("AI 访问", "Let the AI ask"), t("允许 AI 助手查询屏幕内容，并回看最近的画面。查询到的文字和图片会发送给该助手的服务商（例如 Claude 对应 Anthropic）。关闭后「AI 自动」不可用。", "The AI can ask what is on screen and look back a few seconds. What it sees goes to the company behind it (for Claude, Anthropic). AI Auto needs this.")),
       feature("push", t("状态变化提醒", "Tell the AI about changes"), t("切换软件、窗口标题变化等情况发生时，主动通知 AI 助手。每次通知都会消耗助手的使用额度。需同时开启「AI 访问」，目前仅支持以 channel 方式启动的 Claude Code。", "Tells the AI when you switch apps, a window title changes and so on. Every message uses some of your AI plan. Needs \"Let the AI ask\" on, and Claude Code started with channels.")),
-      feature("memory", t("长期记忆", "Long-term memory"), t("保留最近 30 天识别到的文字，让 AI 助手可以搜索以前看过的内容。文字只存储在本机，不保存图片；AI 搜索到的内容会发送给该助手的服务商。需同时开启「AI 访问」。", "Keeps the text of the last 30 days so the AI can search what you saw before. Stored on this PC only, no pictures; what the AI finds goes to the company behind it. Needs \"Let the AI ask\" on.")),
+      feature("memory", t("长期记忆", "Long-term memory"), t("保留最近 30 天识别到的文字，让 AI 助手可以搜索以前看过的内容。文字只存储在本机，不保存图片；AI 搜索到的内容会发送给该助手的服务商。需同时开启「AI 访问」。关闭后，已存的内容仍在本机，可在「设置」中清空。", "Keeps the text of the last 30 days so the AI can search what you saw before. Stored on this PC only, no pictures; what the AI finds goes to the company behind it. Needs \"Let the AI ask\" on. Turning it off keeps what is already saved; clear it under Settings.")),
       feature("log", t("保存记录", "Keep a log"), t("将识别到的文字保存为文件，仅存储在本机。", "Saves the text it sees to a file on this PC only."))]],
   ];
   $("feats").replaceChildren(...groups.map(([title, note, rows]) => {
@@ -306,9 +316,9 @@ function renderFeats() {
   $("featNote").textContent = t("更改会自动保存。Glance 将重新启动几秒，然后按新设置运行。", "Saved right away. Glance pauses a few seconds, then goes on with the new settings.");
 }
 
-function choice(name, options) { // options：[值, 文字]
+function choice(name, options, pick = (value) => call("set_option", name, value)) { // options：[值, 文字]
   const box = el("div", "seg");
-  segment(box, options.map(([value, text]) => [text, S.settings[name] === value, () => call("set_option", name, value)]));
+  segment(box, options.map(([value, text]) => [text, S.settings[name] === value, () => pick(value)]));
   return box;
 }
 function onOff(name, label) {
@@ -335,6 +345,88 @@ function updateRow() {
     : plain(t("检查更新", "Check now"), () => call("check_update"), busy || u.status === "unsupported");
   return [t("当前版本 ", "Version ") + S.version, text, button];
 }
+let store = null, asking = null, cleared = null; // store：硬盘上存了多少；asking：正等着确认的事，{days} 或 {clear: true}，做的时候加上 busy；cleared：上次清空的结果
+const size = (n) => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1) + " GB" : n >= 2 ** 20 ? (n / 2 ** 20).toFixed(1) + " MB" : Math.ceil(n / 1024) + " KB";
+async function loadStore() {
+  try { store = await api.storage(); } catch (e) { store = null; }
+  render();
+}
+async function pickDays(days) {
+  if (days === S.settings.log_days) return;
+  let old = null;
+  try { old = await api.storage(days); } catch (e) { /* 数不出来也要先问 */ }
+  if (days && (!old || old.old)) {
+    asking = { days, old };
+    return render();
+  }
+  asking = null;
+  await call("set_option", "log_days", days);
+}
+async function askClear() { // 点的时候再数一遍：上次数完以后又记了新的
+  cleared = null;
+  await loadStore();
+  if (store && !store.logs && !store.memory) cleared = { logs: 0, memory: false, failed: [] };
+  else if (store) asking = { clear: true };
+  render();
+}
+async function confirmAsk() {
+  const ask = asking;
+  asking = { ...ask, busy: true };
+  render();
+  if (ask.clear) {
+    try {
+      const out = await api.clear_records();
+      cleared = out.cleared;
+      store = out;
+      $("failed").hidden = true;
+    } catch (e) {
+      $("failed").textContent = t("没有清空完，请重试：", "Not fully cleared, try again: ") + (e.message || e);
+      $("failed").hidden = false;
+    }
+  } else await call("set_option", "log_days", ask.days);
+  asking = null;
+  loadStore();
+}
+function askBox(lines, yes) {
+  const box = el("div", "note"), row = el("div", "set"), busy = !!asking.busy;
+  box.setAttribute("role", "alertdialog");
+  box.setAttribute("aria-label", yes);
+  box.style.cssText = "margin:0 0 16px;display:flex;flex-direction:column;gap:8px";
+  row.append(plain(t("取消", "Cancel"), () => { asking = null; render(); }, busy), plain(busy ? t("正在删除…", "Deleting...") : yes, confirmAsk, busy));
+  row.lastChild.style.cssText = "color:var(--bad);border-color:var(--bad);font-weight:600";
+  box.append(...lines.filter(Boolean).map((x) => el("p", "small", x)), row);
+  return box;
+}
+function storeRows() {
+  const days = S.settings.log_days, cap = store ? store.max_mb : 1000, names = (list) => list.slice(0, 5).join(t("、", ", ")) + (list.length > 5 ? t(` 等 ${list.length} 个`, ` and ${list.length - 5} more`) : "");
+  const some = !store ? [] : [store.logs ? t(`日志 ${store.logs} 个，${size(store.log_bytes)}`, `${store.logs} log file(s), ${size(store.log_bytes)}`) : "",
+    store.memory ? t(`长期记忆 ${size(store.memory_bytes)}`, `long-term memory ${size(store.memory_bytes)}`) : ""].filter(Boolean);
+  const have = some.join(t("；", "; ")) || (store ? t("没有日志，也没有长期记忆", "no logs and no long-term memory") : "");
+  const keep = tagRow(t("日志保留时间", "Keep logs for"), (days ? t(`超过 ${days} 天的日志自动删除；总共超过 ${cap} MB 时，从最旧的删起。`, `Logs older than ${days} days are deleted; above ${cap} MB in total the oldest go first.`)
+    : t("日志一直保留，会越积越多。", "Logs are kept forever and keep growing.")) + t("长期记忆不受这里影响，它有自己的期限。", " Long-term memory has its own limit."),
+    choice("log_days", [[7, t("7 天", "7 days")], [30, t("30 天", "30 days")], [90, t("90 天", "90 days")], [0, t("一直保留", "Forever")]], pickDays));
+  const wipe = tagRow(t("清空记录", "Clear everything saved"), (have ? t("现在有：", "Now: ") + have + t("。", ". ") : "") + t("删除本机的全部日志和长期记忆。", "Deletes all logs and long-term memory on this PC."),
+    plain(t("清空…", "Clear..."), askClear, !!asking));
+  const out = [keep];
+  if (asking && asking.days) out.push(askBox([asking.old ? t(`改成 ${asking.days} 天会删除 ${asking.old.old} 个旧日志，共 ${size(asking.old.old_bytes)}，不能恢复。`, `Keeping ${asking.days} days deletes ${asking.old.old} old log file(s), ${size(asking.old.old_bytes)}. This can't be undone.`)
+    : t(`改成 ${asking.days} 天可能会删除旧日志，不能恢复。`, `Keeping ${asking.days} days may delete old logs. This can't be undone.`),
+    ["on", "starting"].includes(S.status) ? "" : t("Glance 现在已暂停，下次开始时删除。", "Glance is paused; they are deleted the next time it starts.")], t("删除旧日志", "Delete old logs")));
+  out.push(wipe);
+  if (asking && asking.clear && store) out.push(askBox([
+    t("会删除：", "Will be deleted: ") + some.join(t("；", "; ")) + t("，以及首页的「最近识别」。不能恢复，AI 也再搜不到。", ", and \"Seen recently\" on the Home page. This can't be undone, and the AI can no longer search it."),
+    t("不会删除：设置、屏蔽名单和标签；调用模型的花费记录（没有屏幕内容）；您自己复制或备份到别处的文件；已经发送给 AI 服务商的内容。", "Will not be deleted: settings, hidden apps and labels; the model spending record (no screen content); copies or backups you made elsewhere; anything already sent to an AI company."),
+    store.others.length ? t("日志文件夹里还有不是 Glance 自动起名的文件，不会删除：", "Files in the log folder that Glance did not name are not deleted: ") + names(store.others) : "",
+    store.outside.length ? t("写在日志文件夹以外的日志不会删除，请自行处理：", "Logs written outside the log folder are not deleted, please handle them yourself: ") + names(store.outside) : "",
+    ["on", "starting"].includes(S.status) ? t("Glance 会停几秒，清空后继续观察，并从头开始记录。", "Glance stops for a few seconds, then goes on watching and starts recording afresh.") : ""], t("全部删除", "Delete all")));
+  if (cleared) {
+    const p = el("p", "note small", cleared.failed.length ? t("有文件没删掉，可能正被别的程序打开，关掉后再清空一次：", "Some files could not be deleted, perhaps another program has them open. Close it and clear again: ") + names(cleared.failed)
+      : !cleared.logs && !cleared.memory ? t("没有可清空的记录。", "Nothing to clear.") : t("已清空，删除了", "Cleared: ") + [cleared.logs ? t(` ${cleared.logs} 个日志`, `${cleared.logs} log file(s)`) : "", cleared.memory ? t("长期记忆", "long-term memory") : ""].filter(Boolean).join(t("和", " and ")) + t("。", "."));
+    p.setAttribute("role", "status");
+    p.style.marginBottom = "16px";
+    out.push(p);
+  }
+  return out;
+}
 function renderSettings() {
   $("settingsTitle").textContent = t("设置", "Settings");
   if (!S.settings) { // 配置文件读不了
@@ -359,6 +451,7 @@ function renderSettings() {
       [t("AI 可回看时长", "How far back the AI can look"), t("最近的画面仅保存在内存中，退出后清除。需开启「AI 访问」。", "Recent pictures stay in memory only and are gone when you quit. Needs AI access on."),
         choice("look_back", [[30, t("30 秒", "30 s")], [10, t("10 秒", "10 s")], [0, t("关闭", "Off")]])],
       [t("识别记录", "Log files"), t("保存在本机的文字记录和性能记录。", "The text and performance logs on this PC."), plain(t("打开文件夹", "Open folder"), () => api.open_logs())],
+      ...storeRows(),
       [t("配置文件", "Config file"), t("更多高级选项，适合熟悉的用户。", "More options, for advanced users."), plain(t("打开文件", "Open file"), () => api.open_config())],
     ]],
     [t("更新", "Updates"), [
@@ -368,7 +461,9 @@ function renderSettings() {
   ];
   $("groups").replaceChildren(...groups.map(([title, rows]) => {
     const box = el("div", "box group");
-    box.append(el("h2", "", title), ...rows.map(([name, desc, control]) => {
+    box.append(el("h2", "", title), ...rows.map((r) => {
+      if (r instanceof Node) return r;
+      const [name, desc, control] = r;
       const row = el("div", "feat"), text = el("div", "grow"), head = el("div", "", name);
       head.style.fontWeight = 600;
       text.append(head);
@@ -457,14 +552,41 @@ function renderTags() {
     })));
 }
 
+function renderChoose() { // 只在还没选过时出现
+  $("chooseTitle").textContent = t("选择读字模式", "Choose how text is read");
+  $("chooseHint").textContent = t("选好之前，Glance 按隐私模式运行。", "Until you choose, Glance runs in privacy mode.");
+  $("modes").replaceChildren(...[
+    ["full", t("完整模式", "Full mode"), t("尽量把字读全，什么都不遮。", "Reads as much as it can and masks nothing."),
+      t("验证码、密码、银行卡号和证件号会原样给 AI 看到，并发送给该 AI 的服务商；开启了记录或长期记忆时，也会原样存在本机。", "Codes, passwords, card and ID numbers are shown to the AI as they are and go to the company behind it. If the log or long-term memory is on, they are also saved on this PC as they are.")],
+    ["privacy", t("隐私模式（开发中）", "Privacy mode (in development)"), t("遮住认得出的验证码、密码、银行卡号和证件号。", "Masks the codes, passwords, card and ID numbers it recognizes."),
+      t("字可能读不完整，也可能有漏遮的。AI 查看的图片不会遮挡。", "Some text may be left out, and some secrets may be missed. Pictures the AI looks at are not masked.")],
+  ].map(([value, name, what, note]) => {
+    const b = el("button", "app"), body = el("div");
+    body.style.cssText = "padding:22px 24px;display:flex;flex-direction:column;gap:12px";
+    body.append(el("h2", "", name), el("div", "", what), el("div", "mut small", note));
+    b.style.cssText = "display:flex;align-items:flex-start";
+    b.append(body);
+    b.addEventListener("click", () => call("set_option", "text_mode", value));
+    return b;
+  }));
+  $("chooseNote").textContent = t("以后可以在「高级设置」中更改。", "You can change this later under Advanced.");
+}
+
 let shown = "";
 function render() {
-  const now = page === "tags" ? page + S.lang + S.settings?.theme : JSON.stringify([S, page, monitors]);
+  const now = page === "tags" ? page + S.lang + S.settings?.theme : JSON.stringify([S, page, monitors, store, asking, cleared]);
   if (now === shown) return; // 没变就不动页面，免得正要点的按钮被换掉
   shown = now;
   document.documentElement.dataset.theme = S.settings ? S.settings.theme : "system";
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
   const names = { home: t("首页", "Home"), watch: t("观察范围", "What to watch"), feat: t("高级设置", "Advanced"), tags: t("标签", "Labels"), settings: t("设置", "Settings") };
+  const ask = !!S.settings && !S.settings.text_mode;
+  $("choose").hidden = !ask;
+  $("nav").hidden = ask;
+  if (ask) {
+    for (const id of Object.keys(names)) $(id).hidden = true;
+    return renderChoose();
+  }
   $("nav").replaceChildren(...Object.entries(names).map(([id, name]) => {
     const b = el("button", id === page ? "on" : "", name);
     if (id === page) b.setAttribute("aria-current", "page");
@@ -476,10 +598,12 @@ function render() {
 }
 function go(id) {
   page = id;
+  asking = cleared = null;
   render();
   document.querySelector("main").scrollTop = 0;
   if (id === "watch") refreshCards();
   if (id === "tags") tagCall("tags");
+  if (id === "settings") loadStore();
 }
 window.addEventListener("pywebviewready", async () => {
   api = window.pywebview.api;
@@ -488,6 +612,7 @@ window.addEventListener("pywebviewready", async () => {
   S = await api.state();
   go(S.first ? "watch" : "home");
   setInterval(async () => { if (!document.hidden) call("state"); }, 1000);
+  setInterval(() => { if (!document.hidden && page === "settings" && !asking) loadStore(); }, 3000); // 旧日志在后台删，删完数字要跟上
 });
 </script>
 </body>

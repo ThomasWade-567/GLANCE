@@ -53,6 +53,7 @@ ROLE_ZH = {
 # 读「状态」（v0.5）：开关、勾选框是开还是关，单选框选没选中，按钮能不能按。
 # 这些都是控件自己告诉系统的（读屏软件也是这么念出「已选中」的），不看像素。
 # Win11 设置里的开关、Word 的「加粗」这类按下去会保持的按钮，系统里是「带 Toggle 的按钮」，这里叫 toggle。
+SWITCH_ROLES = {"toggle", "check_box", "radio_button"}  # 「拨一下就变」的控件：状态行列出来，变了推送
 STATE_ROLES = {"button", "split_button", "check_box", "radio_button"}
 STATE_ZH = {"on": "开", "off": "关", "mixed": "部分选中", "selected": "已选中", "not selected": "没选中", "disabled": "不能点"}
 TOGGLE_STATES = {0: "off", 1: "on", 2: "mixed"}  # UIA 的 ToggleState

@@ -15,14 +15,14 @@ from glance.layout import Line
 
 def test_defaults():
     s = ocr.settings({})
-    assert (s.threads, s.cls, s.mode, s.min_side, s.reread, s.confirm) == (4, True, "full", 0, 0.8, 2)
-    v03 = ocr.settings({"ocr_threads": 0, "ocr_min_side": 736, "ocr_reread": 0, "ocr_confirm": 1, "ocr_device": "cpu"})
+    assert (s.threads, s.cls, s.mode, s.min_side, s.reread, s.confirm) == (4, False, "full", 0, 0.8, 2)
+    v03 = ocr.settings({"ocr_threads": 0, "ocr_cls": True, "ocr_min_side": 736, "ocr_reread": 0, "ocr_confirm": 1, "ocr_device": "cpu"})
     assert v03 == ocr.V03
 
 
 def test_values():
-    s = ocr.settings({"ocr_threads": 2, "ocr_cls": False, "ocr": "rules", "ocr_min_side": 0, "ocr_reread": 0.7, "ocr_confirm": 3})
-    assert (s.threads, s.cls, s.mode, s.min_side, s.reread, s.confirm) == (2, False, "rules", 0, 0.7, 3)
+    s = ocr.settings({"ocr_threads": 2, "ocr_cls": True, "ocr": "rules", "ocr_min_side": 0, "ocr_reread": 0.7, "ocr_confirm": 3})
+    assert (s.threads, s.cls, s.mode, s.min_side, s.reread, s.confirm) == (2, True, "rules", 0, 0.7, 3)
 
 
 def test_bad_values():
