@@ -37,6 +37,7 @@ DEFAULT_PLUGINS = [
 DEFAULT_DIRS = ["./plugins"]
 QUEUE_SIZE = 1000  # 每个插件的队列最多放这么多事件，满了丢最旧的
 MAX_ERRORS = 10  # on_event 连续出错这么多次就禁用插件
+BUILTIN_REST = 60.0  # 内置插件不永远禁用，歇这么多秒再试：多半是硬盘满了、文件被占着，过一会儿就好
 SETUP_TIMEOUT = 5.0  # setup 超过这么多秒就跳过这个插件
 SHUTDOWN_TIMEOUT = 5.0  # 退出时最多等每个插件这么多秒
 HISTORY_SECONDS = 300.0  # 总线保留最近 5 分钟的事件，给 ctx.recent 用
@@ -92,6 +93,10 @@ class PluginContext:
         """最新一帧里的窗口，从最上层到最下层（见 Pipeline.windows）。回放时是空的。"""
         lister = self.bus.window_lister if self.bus is not None else None
         return lister() if lister else []
+
+    def slower(self) -> int:
+        """电脑忙，现在该慢几倍（1 = 不用放慢，见 pace.py）。定时看画面的插件把间隔乘上它。"""
+        return self.bus.slower() if self.bus is not None else 1
 
     def scene(self) -> dict | None:
         """最新的「当前局面」（最近一个 scene 事件的拷贝，见 builtin:scene）。没有时返回 None。"""
@@ -168,6 +173,7 @@ class PluginRunner:
         self.dropped = 0  # 因为队列满被丢掉的事件数
         self.disabled = False
         self.builtin = False  # 内置插件（控制台、日志文件）
+        self._back_at = 0.0  # 禁用了的内置插件，到这个时刻再试
         self._on_disabled = on_disabled
         self._queue: collections.deque = collections.deque()
         self._cond = threading.Condition()
@@ -187,6 +193,8 @@ class PluginRunner:
         return self._setup_ok
 
     def wants(self, event: dict) -> bool:
+        if self.disabled and self.builtin and time.monotonic() >= self._back_at:
+            self.disabled = False
         if self.disabled or event.get("source") == self.name:  # 自己发的事件不发回给自己
             return False
         kind = event.get("type")
@@ -245,11 +253,12 @@ class PluginRunner:
                 errors += 1
                 self.log.exception(tr("%s 处理事件出错（连续第 %d 次）", "%s failed to handle an event (%d in a row)"), self.name, errors)
                 if errors >= self.entry.max_errors:
-                    self.disabled = True
+                    errors, self._back_at, self.disabled = 0, time.monotonic() + BUILTIN_REST, True
                     with self._cond:
                         self._queue.clear()
-                    self._on_disabled(self.name, tr("{name}: 连续出错 {n} 次，已禁用", "{name}: {n} errors in a row, disabled",
-                                                         name=self.name, n=errors))
+                    said = {"name": self.name, "n": self.entry.max_errors}
+                    self._on_disabled(self.name, tr("{name}: 连续出错 {n} 次，{s:.0f} 秒后再试", "{name}: {n} errors in a row, trying again in {s:.0f} s", s=BUILTIN_REST, **said)
+                                      if self.builtin else tr("{name}: 连续出错 {n} 次，已禁用", "{name}: {n} errors in a row, disabled", **said))
         self._shutdown()
 
     def _shutdown(self) -> None:
@@ -274,6 +283,7 @@ class Dispatcher:
         # 取最新一帧的一块（Pipeline.grab）。回放时为 None，ctx.grab 返回 None
         self.grabber: Callable[..., Any] | None = None
         self.window_lister: Callable[[], list[dict]] | None = None  # Pipeline.windows；回放时为 None
+        self.slower: Callable[[], int] = lambda: 1  # 电脑忙时该慢几倍（Pace.slower）
         # True = 正在实时观察屏幕，ctx.now() 用真实时间；回放时用最新事件的时间
         self.live = False
         self._history: collections.deque = collections.deque(maxlen=HISTORY_MAX)

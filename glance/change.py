@@ -55,6 +55,10 @@ class ChangeTracker:
         """还有没停稳、等着识别的区域吗。"""
         return self._dirty_since is not None and bool(np.isfinite(self._dirty_since).any())
 
+    def reset(self) -> None:
+        """忘掉以前的画面：下一帧当作第一帧，整个重新识别。"""
+        self._prev = self._dirty_since = self._last_change = None
+
     def update(self, frame: np.ndarray, now: float, dirty: list[Box] | None = None) -> list[Box]:
         """输入新的一帧（BGR uint8），返回「已经停稳、可以识别」的区域。
 

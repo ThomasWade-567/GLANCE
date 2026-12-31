@@ -29,7 +29,7 @@ def test_bad_values():
     for config, word in [({"ocr_threads": -1}, "ocr_threads"), ({"ocr_threads": True}, "ocr_threads"),
                          ({"ocr_threads": "2"}, "ocr_threads"), ({"ocr_cls": "no"}, "ocr_cls"), ({"ocr": "some"}, "ocr"), ({"ocr_min_side": -1}, "ocr_min_side"),
                          ({"ocr_reread": 1.5}, "ocr_reread"), ({"ocr_reread": True}, "ocr_reread"), ({"ocr_reread": "0.8"}, "ocr_reread"),
-                         ({"ocr_confirm": 0}, "ocr_confirm"), ({"ocr_device": "gpu"}, "ocr_device"), ({"ocr_confirm": 2.0}, "ocr_confirm"), ({"ocr_confirm": True}, "ocr_confirm")]:
+                         ({"ocr_confirm": 0}, "ocr_confirm"), ({"ocr_device": "tpu"}, "ocr_device"), ({"ocr_confirm": 2.0}, "ocr_confirm"), ({"ocr_confirm": True}, "ocr_confirm")]:
         try:
             ocr.settings(config)
         except ValueError as e:

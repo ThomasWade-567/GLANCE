@@ -248,7 +248,8 @@ def test_two_ocr_workers():
     assert len([e for e in events if e["type"] == "text"]) == 1
 
 
-def test_thread_error_reaches_main_thread():
+def test_thread_error_reaches_main_thread(monkeypatch):
+    monkeypatch.setattr("glance.pipeline.RETRIES", 0)  # 重试见 test_recovery.py
     class Broken(FakeBackend):
         def latest(self):
             raise RuntimeError("截屏坏了")

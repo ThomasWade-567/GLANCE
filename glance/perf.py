@@ -39,12 +39,12 @@ class _GpuCounters:
 
     _Item._fields_ = [("name", wintypes.LPWSTR), ("v", _Value)]
 
-    def __init__(self):
+    def __init__(self, paths=(ENGINE, MEMORY)):
         self._pdh = ctypes.WinDLL("pdh")
         self._query = ctypes.c_void_p()
         self._check(self._pdh.PdhOpenQueryW(None, None, ctypes.byref(self._query)))
         self._counters = []
-        for path in (self.ENGINE, self.MEMORY):
+        for path in paths:
             c = ctypes.c_void_p()
             self._check(self._pdh.PdhAddEnglishCounterW(self._query, path, None, ctypes.byref(c)))
             self._counters.append(c)
@@ -67,6 +67,11 @@ class _GpuCounters:
         items = ctypes.cast(buf, ctypes.POINTER(self._Item))
         return [(items[i].name, items[i].v.value) for i in range(count.value) if items[i].v.status <= 1]
 
+    def others(self, pid: int) -> tuple[float, float]:
+        """(别的程序, Glance 自己) 各用了显卡的百分之几。"""
+        self._check(self._pdh.PdhCollectQueryData(self._query))
+        return others_gpu(self._array(self._counters[0]), pid)
+
     def sample(self, pid: int) -> dict:
         self._check(self._pdh.PdhCollectQueryData(self._query))
         return summarize_gpu(self._array(self._counters[0]), self._array(self._counters[1]), pid)
@@ -84,6 +89,53 @@ def summarize_gpu(engines: list[tuple[str, float]], memory: list[tuple[str, floa
     return {"gpu": round(max(own.values(), default=0.0), 1),
             "gpu_total": round(min(max(total.values(), default=0.0), 100.0), 1),
             "vram_mb": round(sum(v for n, v in memory if n.startswith(mine)) / 2**20)}
+
+
+def others_gpu(engines: list[tuple[str, float]], pid: int) -> tuple[float, float]:
+    """(别的程序, Glance 自己) 各用了显卡的百分之几：各取最忙的那个引擎。只看画图和计算的，视频解码、拷贝再忙也不耽误谁。
+
+    引擎的名字由显卡驱动定：3D、Compute_0、Cuda、Graphics_1（有的 NVIDIA 驱动把 DirectML 算在这里）、High Priority 3D（AMD）。"""
+    others, own, mine = collections.Counter(), collections.Counter(), f"pid_{pid}_"
+    for name, value in engines:
+        engine = name.partition("_luid_")[2]
+        if re.search(r"engtype_.*(3d|compute|cuda|graphics)", engine, re.IGNORECASE):
+            (own if name.startswith(mine) else others)[engine] += value
+    return min(max(others.values(), default=0.0), 100.0), min(max(own.values(), default=0.0), 100.0)
+
+
+class Others:
+    """别的程序现在让电脑多忙（见 pace.py）。不是 Windows 时 sample() 返回 None。"""
+
+    def __init__(self):
+        self._gpu, self._last = None, None
+        if sys.platform != "win32":
+            return
+        self._k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._k.GetSystemTimes.argtypes = [ctypes.c_void_p] * 3
+        try:
+            self._gpu = _GpuCounters((_GpuCounters.ENGINE,))
+        except OSError:  # 没有显卡计数器：只看处理器
+            pass
+        self._last = self._times()
+
+    def _times(self) -> tuple[float, float, float]:
+        """整台电脑到现在 (一共, 闲着, Glance 自己) 的处理器秒数。"""
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))  # 单位 100 纳秒；kernel 里包含闲着的
+        self._k.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+        return (kernel.value + user.value) / 1e7, idle.value / 1e7, time.process_time()
+
+    def sample(self) -> list[tuple[float, float]] | None:
+        """从上一次到现在，处理器和显卡（量得到的话）各一对：(别的程序, Glance 自己) 用了百分之几。"""
+        if self._last is None:
+            return None
+        now, last = self._times(), self._last
+        self._last = now
+        total, idle, own = (a - b for a, b in zip(now, last))
+        loads = [(max(total - idle - own, 0.0) / total * 100, own / total * 100)] if total > 0 else []
+        try:
+            return loads + ([self._gpu.others(os.getpid())] if self._gpu else [])
+        except OSError:
+            return loads
 
 
 class _MemoryCounters(ctypes.Structure):

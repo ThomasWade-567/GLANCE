@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from glance import background, pictures
 from glance.events import ObjectEvent
 from glance.mcp import event_line
 from glance.objects import (EXCLUDED, UI, Namer, ObjectsPlugin, detect_tiled, dfine_fix, merge, parse_names, parse_replaces, postprocess,
@@ -49,6 +50,9 @@ class FakeCtx:
 
     def now(self):
         return 0.0
+
+    def slower(self):
+        return 1
 
     def emit(self, type, **fields):
         self.events.append({"type": type, **fields})
@@ -468,7 +472,7 @@ def test_namer_top_drops_names_siglip_does_not_think_of():
 
 def test_namer_top_lets_both_models_decide_the_name():
     class Embs:
-        # cat dog cup | llama | (ui)
+        # bench couch cup | gate | (ui)
         text_embs = np.eye(5, dtype=np.float32)
 
         def __init__(self, looks):
@@ -477,26 +481,108 @@ def test_namer_top_lets_both_models_decide_the_name():
         def embed(self, images):
             return [np.array(v, np.float32) for v in self.looks]
 
-    def name(o, look, words=("llama",)):
+    def name(o, look, words=("gate",)):
         look = look if words else [*look[:3], look[4], 0]
-        out = Namer(["cat", "dog", "cup"], [], Path("x"), labeler=Embs([look]), top=2, words=words).name(np.zeros((300, 300, 3), np.uint8), [o], 0.6)
+        out = Namer(["bench", "couch", "cup"], [], Path("x"), labeler=Embs([look]), top=2, words=words).name(np.zeros((300, 300, 3), np.uint8), [o], 0.6)
         assert all("also" not in k for k in out)
         return [k["name"] for k in out]
 
-    likes_dog = [0.38, 0.4, 0.1, 0, 0]
+    likes_couch = [0.38, 0.4, 0.1, 0, 0]
     box = (10, 10, 100, 100)
-    assert name(obj("dog", 0.55, box), likes_dog) == ["dog"]  # 把握不够 0.6，但 SigLIP 也说是狗
-    assert name(obj("dog", 0.45, box), likes_dog) == []
-    assert name(obj("cat", 0.7, box), likes_dog) == ["cat"]  # 猫排第二，把握够
-    assert name(obj("cat", 0.55, box), likes_dog) == []
-    assert name({**obj("cat", 0.55, box), "also": {"dog": 0.3}}, likes_dog) == ["dog"]  # 检测器的第二选择正好是 SigLIP 的第一名
-    assert name({**obj("cat", 0.45, box), "also": {"dog": 0.3}}, likes_dog) == []  # 太没把握，不改名
-    assert name(obj("cup", 0.9, box), likes_dog) == []  # 排第三
-    assert name(obj("cat", 0.9, box), [0.3, 0.4, 0.1, 0, 0]) == []  # 排第二，但差得远
-    assert name(obj("dog", 0.55, box), [0.03, 0.05, 0, 0, 0]) == []  # 排第一，但不怎么像
-    assert name(obj("cat", 0.55, box), [0.3, 0.2, 0.1, 0.4, 0]) == ["llama"]  # 检测器没有的名字，明显更像
-    assert name(obj("cat", 0.9, box), [0.3, 0.2, 0.1, 0.32, 0]) == ["cat"]  # 只像一点点：不改
-    assert name(obj("cat", 0.9, box), [0.3, 0.2, 0.1, 0.4, 0.5]) == []  # 其实是界面
+    assert name(obj("couch", 0.55, box), likes_couch) == ["couch"]  # 把握不够 0.6，但 SigLIP 也说是沙发
+    assert name(obj("couch", 0.45, box), likes_couch) == []
+    assert name(obj("bench", 0.7, box), likes_couch) == ["bench"]  # 长椅排第二，把握够
+    assert name(obj("bench", 0.55, box), likes_couch) == []
+    assert name({**obj("bench", 0.55, box), "also": {"couch": 0.3}}, likes_couch) == ["couch"]  # 检测器的第二选择正好是 SigLIP 的第一名
+    assert name({**obj("bench", 0.45, box), "also": {"couch": 0.3}}, likes_couch) == []  # 太没把握，不改名
+    assert name(obj("cup", 0.9, box), likes_couch) == []  # 排第三
+    assert name(obj("cup", 0.9, box), [0.4, 0.39, 0.385, 0, 0]) == ["cup"]  # 排第三，但差得很少，检测器又很有把握
+    assert name(obj("cup", 0.75, box), [0.4, 0.39, 0.385, 0, 0]) == []
+    assert name(obj("bench", 0.9, box), [0.3, 0.4, 0.1, 0, 0]) == []  # 排第二，但差得远
+    assert name(obj("couch", 0.55, box), [0.03, 0.05, 0, 0, 0]) == []  # 排第一，但不怎么像
+    assert name(obj("bench", 0.55, box), [0.3, 0.2, 0.1, 0.4, 0]) == ["gate"]  # 检测器没有的名字，明显更像
+    assert name(obj("bench", 0.9, box), [0.3, 0.2, 0.1, 0.32, 0]) == ["bench"]  # 只像一点点：不改
+    assert name(obj("bench", 0.9, box), [0.3, 0.2, 0.1, 0.4, 0.5]) == []  # 其实是界面
+
+
+def test_siglip_chooses_among_animals():
+    """框里是动物，但检测器没有这一种（山羊常叫成鹿）：SigLIP 说更像另一种动物就改；不是动物的不受影响。"""
+    class Embs:
+        text_embs = np.eye(5, dtype=np.float32)  # deer car | goat door | (ui)
+
+        def __init__(self, look):
+            self.look = look
+
+        def embed(self, images):
+            return [np.array(self.look, np.float32)] * len(images)
+
+    def name(o, look):
+        namer = Namer(["deer", "car"], [], Path("x"), labeler=Embs(look), top=2, words=("goat", "door"))
+        return [k["name"] for k in namer.name(np.zeros((300, 300, 3), np.uint8), [o], 0.6)]
+
+    box = (10, 10, 100, 100)
+    assert name(obj("deer", 0.8, box), [0.1, 0, 0.125, 0, 0]) == ["goat"]
+    assert name(obj("deer", 0.8, box), [0.11, 0, 0.125, 0, 0]) == ["deer"]  # 差得不多：不改
+    assert name(obj("deer", 0.8, box), [0.05, 0, 0.09, 0, 0]) == ["deer"]  # 山羊也不怎么像：不改
+    assert name(obj("deer", 0.8, box), [0.1, 0, 0.125, 0, 0.2]) == []  # 其实是界面
+    assert name(obj("deer", 0.8, box), [0.1, 0.02, 0, 0.125, 0]) == ["deer"]  # 门不是动物，要领先更多才改
+
+
+def test_a_vehicle_stays_when_the_models_only_disagree_on_the_kind():
+    """两个模型都说是车，只是哪一种不一样：照检测器的报，不丢掉。"""
+    class Embs:
+        text_embs = np.eye(6, dtype=np.float32)  # car truck bus work-vehicle chair | (ui)
+
+        def __init__(self, look):
+            self.look = look
+
+        def embed(self, images):
+            return [np.array(self.look, np.float32)] * len(images)
+
+    def name(o, look):
+        namer = Namer(["car", "truck", "bus", "work vehicle", "chair"], [], Path("x"), labeler=Embs(look), top=2)
+        return [k["name"] for k in namer.name(np.zeros((300, 300, 3), np.uint8), [o], 0.6)]
+
+    box = (10, 10, 150, 150)
+    assert name(obj("car", 0.6, box), [0.08, 0.1, 0.09, 0.12, 0, 0]) == ["car"]
+    assert name(obj("car", 0.6, box), [0.08, 0.1, 0.09, 0.12, 0.125, 0]) == []  # 最像椅子
+    assert name(obj("car", 0.6, box), [0.08, 0.1, 0.09, 0.12, 0, 0.2]) == []  # 其实是界面
+    assert name(obj("chair", 0.6, box), [0.08, 0.1, 0.09, 0.12, 0, 0]) == []  # 检测器没说是车
+
+
+def test_small_boxes_are_looked_at_with_more_around_them():
+    from glance.objects import crop
+
+    img = np.zeros((1000, 1000, 3), np.uint8)
+    assert crop(img, [400, 400, 100, 50], small=True).shape[:2] == (150, 200)
+    assert crop(img, [400, 400, 100, 50]).shape[:2] == (60, 120)
+    assert crop(img, [400, 400, 200, 200], small=True).shape[:2] == (240, 240)
+
+    class Embs:
+        text_embs = np.eye(3, dtype=np.float32)  # cup desk | (ui)
+
+        def embed(self, images):  # 连着周围看像桌子，只看框里像杯子
+            return [np.array([0, 0.3, 0] if im.shape[0] > 60 else [0.3, 0, 0], np.float32) for im in images]
+
+    namer = Namer(["cup", "desk"], [], Path("x"), labeler=Embs(), top=2)
+    found = [obj("cup", 0.7, (400, 400, 50, 50)), obj("person", 0.9, (100, 100, 50, 50))]
+    assert [o["name"] for o in namer.name(img, found, 0.6)] == ["person", "cup"]
+
+
+def test_small_drawn_icons_are_not_objects():
+    """网页上的小按钮常被叫成交通标志：小框里大半是同一个颜色就不报，拍到的小东西照样报。"""
+    class NoLook:
+        text_embs = np.eye(3, dtype=np.float32)
+
+        def embed(self, images):
+            raise AssertionError("small boxes are not looked at")
+
+    img = np.full((300, 300, 3), 255, np.uint8)
+    img[30:40, 20:60] = 0  # 白底黑字的按钮
+    img[100:130, 10:110] = np.random.default_rng(0).integers(0, 256, (30, 100, 3))
+    found = [obj("cat", 0.9, (10, 20, 100, 30)), obj("dog", 0.9, (10, 100, 100, 30))]
+    names = lambda top: [o["name"] for o in Namer(["cat", "dog"], [], Path("x"), labeler=NoLook(), top=top).name(img, found, 0.5)]
+    assert names(2) == ["dog"] and names(0) == ["cat", "dog"]
 
 
 def test_no_word_for_people_or_what_they_wear():
@@ -738,7 +824,7 @@ def test_model_is_let_go_when_turned_off():
         p = ObjectsPlugin({}, detector_factory=factory)
         p.load = lambda: setattr(p, "detector", p.factory()) or True
         p.step = lambda: None
-        p.setup(type("Ctx", (), {"log": logging.getLogger("glance.test")})())
+        p.setup(type("Ctx", (), {"log": logging.getLogger("glance.test"), "slower": lambda self: 1})())
         while not made:
             time.sleep(0.01)
         p.shutdown()
@@ -752,3 +838,177 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("通过", name)
+
+
+class FakeBackground:
+    def __init__(self, answers):
+        self.answers = list(answers)
+
+    def look(self, img):
+        names = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        return [{**obj(n, 0.95, (0, 0, 160, 50)), "background": True} for n in names]
+
+
+def test_background_is_reported_last_without_tracking():
+    p, ctx, _ = make([[obj("cat", 0.7)]], background=True)
+    p.background = FakeBackground([["tree", "cat"]])  # 检测器已经认出的名字不重复说
+    run(p, ctx, 4)
+    assert [e["names"] for e in ctx.events] == ["cat, tree"]
+    e = ctx.events[0]
+    assert [o["name"] for o in e["objects"]] == ["cat", "tree"]  # 把握更高也排在后面
+    assert e["objects"][1]["background"] and "id" not in e["objects"][1]
+    assert [c["name"] for c in e["changes"]] == ["cat"]
+
+
+def test_background_missed_once_is_kept_and_leaving_is_reported():
+    p, ctx, _ = make([[]], background=True)
+    p.background = FakeBackground([["sky"], ["sky"], [], ["sky"], [], [], []])
+    run(p, ctx, 4)
+    assert [e["names"] for e in ctx.events] == ["sky"]
+    run(p, ctx, 3, start=4)
+    assert [e["names"] for e in ctx.events] == ["sky", ""]
+
+
+def test_background_unavailable_keeps_objects_working(tmp_path):
+    p, ctx, _ = make([[obj("cat")]], background=True, background_dir=str(tmp_path), download=False, model_dir=str(tmp_path))
+    p._load_background()  # 没有模型文件
+    assert p.background is None
+    run(p, ctx, 2)
+    assert [e["names"] for e in ctx.events] == ["cat"]
+
+
+def test_background_is_on_by_default_only_on_the_gpu(tmp_path, monkeypatch):
+    from glance.objects import MODEL_FILES
+
+    monkeypatch.setattr(background, "Background", lambda *a, **k: FakeBackground([[]]))
+    for name in MODEL_FILES:
+        (tmp_path / name).touch()
+
+    def on(device, **options):
+        det = FakeDetector([[]])
+        det.device = device
+        p = ObjectsPlugin({"model": "nano", "model_dir": str(tmp_path), "download": False, "recheck": False, **options},
+                          detector_factory=lambda: det, start_thread=False)
+        p.setup(FakeCtx())
+        assert p.load()
+        return p.background is not None
+
+    assert on("Dml") and not on("CPU")
+    assert not on("Dml", background=False) and on("CPU", background=True)
+
+
+def test_background_regions():
+    scores = np.zeros((133, 40, 40), np.float32)
+    scores[0] = 0.9  # 人：不取
+    scores[119, :20] = 1.4  # 天空
+    scores[116, 20:30] = 0.95  # 树
+    scores[103, 30:36], scores[99, 36:39] = 0.95, 0.95  # 一半叫海一半叫河：合成一片
+    scores[106, 39, :5] = 0.95  # 太小
+    gray = np.random.default_rng(0).integers(0, 256, (40, 40)).astype(np.uint8)
+    found = [o for o, _ in background.regions(scores, gray, 1600, 800)]
+    assert [o["name"] for o in found] == ["sky", "tree", "sea"]
+    assert found[0]["score"] == 0.95 and found[1]["bbox"] == [0, 400, 1600, 200]
+    gray[:20] = 250  # 一整块同一个颜色：网页底色，不是天空
+    assert [o["name"] for o, _ in background.regions(scores, gray, 1600, 800)] == ["tree", "sea"]
+
+
+def test_background_regions_skip_cells_that_look_like_nothing():
+    """黑边和空白处哪一类都不像，硬挑出来的最像的常常是树：不能让它们把旁边真的树拉低到不报。"""
+    scores = np.zeros((133, 40, 40), np.float32)
+    scores[116] = 0.01
+    scores[116, 10:20, 10:20] = 0.95
+    gray = np.zeros((40, 40), np.uint8)
+    gray[10:20, 10:20] = np.arange(100).reshape(10, 10)
+    (tree, _), = background.regions(scores, gray, 400, 400)
+    assert tree["name"] == "tree" and tree["score"] == 0.95 and tree["bbox"] == [100, 100, 100, 100]
+    scores[116] = 0.01
+    assert background.regions(scores, gray, 400, 400) == []
+
+
+def test_pictures_find_photos_on_a_page():
+    page = np.full((900, 1600, 3), 255, np.uint8)
+    page[100:110, 100:800:7] = 0  # 一行字：不是图片
+    page[300:700, 200:800] = np.random.default_rng(0).integers(0, 256, (400, 600, 3))
+    page[300:700, 1000:1400] = (200, 80, 20)  # 单色的图（海报）
+    found = pictures.find(page)
+    assert found[-1] == [0, 0, 1600, 900] and len(found) == 3
+    for box, want in zip(found, ([200, 300, 600, 400], [1000, 300, 400, 400])):
+        assert max(abs(a - b) for a, b in zip(box, want)) <= 40  # 小格大约 27 像素
+
+
+def test_pictures_name_only_what_is_clearly_most_alike(tmp_path):
+    own = sum(len(ts) for ts in pictures.NAMES.values())
+    size = own + len(pictures.RIVALS) + 2
+
+    class Embs:
+        text_embs = np.eye(size, dtype=np.float32)[:-2]
+        like: dict = {}
+        asked = 0
+
+        def embed(self, images):
+            self.asked += 1
+            emb = np.zeros(size, np.float32)
+            for i, v in self.like.items():
+                emb[i] = v
+            return [emb for _ in images]
+
+    e = Embs()
+    p = pictures.Pictures(tmp_path, {"bed": np.eye(size, dtype=np.float32)[-2], "car": np.eye(size, dtype=np.float32)[-1]}, labeler=e)
+    img = np.full((90, 160, 3), 30, np.uint8)
+
+    def names(like):
+        p.last, e.like = [], like
+        return [o["name"] for o in p.look(img)]
+
+    assert names({0: 0.11, 1: 0.12, own: 0.10}) == ["statue"]  # 同一个名字的两种说法不算对手
+    assert names({0: 0.09}) == []  # 都不像
+    assert names({0: 0.11, own: 0.12}) == []  # 更像真人
+    assert names({size - 2: 0.15, size - 1: 0.12}) == ["bed"]
+    assert names({size - 2: 0.15, size - 1: 0.14}) == []  # 检测模型的名字要领先一截
+    names({0: 0.12})
+    asked = e.asked
+    assert p.look(img)[0]["bbox"] == [0, 0, 160, 90] and e.asked == asked  # 没变：不再问
+    p.look(255 - img)
+    assert e.asked == asked + 1
+
+
+def test_pictures_do_not_repeat_other_names():
+    p, ctx, _ = make([[obj("cat", 0.7)]], background=True)
+    p.background, p.pictures = FakeBackground([["tree"]]), FakeBackground([["tree", "cat", "statue"]])
+    run(p, ctx, 4)
+    assert [e["names"] for e in ctx.events] == ["cat, statue, tree"]
+
+
+def test_background_recheck_drops_what_looks_like_something_else(tmp_path, monkeypatch):
+    class Session:
+        def run(self, _, inputs):
+            scores = np.zeros((1, 133, 40, 40), np.float32)
+            scores[0, 119, :22], scores[0, 85, 22:] = 0.9, 0.9  # 上面天空（大一点，排前面），下面窗帘
+            return [scores]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    class Embs:
+        text_embs = np.eye(len(set(background.NAMES.values())) + len(background.OTHER), dtype=np.float32)
+
+        def embed(self, images):
+            sky, curtain = images
+            asked.append(len(images))
+            assert (sky != 128).any()
+            names = sorted(set(background.NAMES.values()))
+            a, b = np.zeros((2, len(self.text_embs)), np.float32)
+            a[names.index("sky")], a[-1] = 0.10, 0.11  # 差一点点：留下
+            b[names.index("curtain")], b[-1] = 0.06, 0.10  # 其实更像别的
+            return [a, b]
+
+    asked = []
+    monkeypatch.setattr(background, "open_session", lambda *a, **k: Session())
+    b = background.Background(tmp_path, tmp_path, labeler=Embs())
+    img = np.random.default_rng(0).integers(0, 256, (120, 160, 3)).astype(np.uint8)
+    assert [o["name"] for o in b.look(img)] == ["sky"]
+    assert [o["name"] for o in b.look(img)] == ["sky"] and asked == [2]  # 同一块地方刚查过，不再问
+    grid = np.zeros((40, 40), bool)
+    grid[:20] = True
+    part = background.only(np.full((120, 160, 3), 9, np.uint8), [0, 30, 160, 60], grid)  # 框的上半是这一块，下半不是
+    assert (part[:112] == 9).all() and (part[112:] == 128).all()

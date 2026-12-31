@@ -318,7 +318,8 @@ def test_alert_missed_while_disconnected_comes_later(live):
     assert len(json.loads(p.changes(-1, client="c"))["changes"]) == 1
 
 
-def test_closing_glance_is_said(live):
+def test_closing_glance_is_said(live, monkeypatch):
+    monkeypatch.setattr(mcp, "GONE_S", 0.5)
     s, p, log_dir = live
     sent, stop = [], threading.Event()
     threading.Thread(target=mcp.push_loop, args=(log_dir, sent.append, stop, 25.0, 0.05), daemon=True).start()
@@ -329,7 +330,7 @@ def test_closing_glance_is_said(live):
     assert until(lambda: sent)
     time.sleep(0.3)
     stop.set()
-    assert len(sent) == 1 and "forgotten" in sent[0]["params"]["content"]
+    assert len(sent) == 1 and "are saved and go on" in sent[0]["params"]["content"]
 
 
 def test_watch_wait_command(live):

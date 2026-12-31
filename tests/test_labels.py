@@ -40,6 +40,9 @@ class FakeCtx:
         self.grabs = []
         self.log = logging.getLogger("glance.test")
 
+    def slower(self):
+        return 1
+
     def emit(self, type, **fields):
         self.events.append({"type": type, **fields})
 

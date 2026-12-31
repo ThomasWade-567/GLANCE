@@ -49,6 +49,9 @@ class TextOutput:
             # 记录开头先写屏幕信息，之后看记录的人/模型才知道坐标的含义
             for info in self.screens.values():
                 self._write(info)
+        elif kind == "lifecycle" and event.get("state") == "waiting":
+            if not self.console:  # 黑窗口里主程序自己说过了
+                self._line(event, event.get("detail", ""))
         elif kind == "lifecycle" and event.get("state") == "stop":
             if self.console:
                 print(tr("已停止。", "Stopped."), flush=True)
@@ -74,6 +77,8 @@ class TextOutput:
             self._line(event, tr("状态变了：{t}", "State changed: {t}", t=event.get("text", "")))
         elif kind == "watch":
             self._line(event, tr("盯着的事：{t}", "Watch: {t}", t=event.get("text", "")))
+        elif kind == "follow":
+            self._line(event, tr("盯住的东西：{t}", "Following: {t}", t=event.get("text", "")))
         elif kind == "window":
             desc = self.screens.get(event["screen"], screen_label(event["screen"]))
             if event["moved"]:

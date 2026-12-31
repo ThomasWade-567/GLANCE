@@ -12,7 +12,8 @@
 - 人（person）默认丢掉。people_apps 里列出的程序在前台时才看人（比如视频播放器）：只知道「有个人」、在哪、往哪走，
   不认是谁，也不分敌我。公平原则：不要用在和真人对战的游戏里，那等于报敌人的位置。
   只看物品、物体和场景里的东西。
-- 不写 model 时：显卡能用（见 gpu.available）用 dfine-l，否则用 nano。
+- 不写 model 时：显卡能用、自己的显存至少有 6 GB（见 gpu.room）用 dfine-l，否则用 nano。
+  显存不到 6 GB 的显卡，也不自动打开 recheck 和 background：显存装不下，核显也太慢。写了的照写的来。
   dfine-s / dfine-m / dfine-l 是 D-FINE（Apache-2.0，Objects365 的 365 类，见 README），认识的东西多，也更吃显卡。
   鞋、手套、眼镜这些穿戴在人身上的不报：报了就等于说那里有人。
 - 这是「模型猜的」：每个东西都带把握（0~1），给 AI 时标成 (detector guess)。
@@ -28,6 +29,7 @@
 - 跟踪（第 3 步，track，默认开）：给每个东西编号，哪个出现了、往哪移动了、哪个消失了，写在 object 事件的 changes 里
   （见 track.py）。同名的有 3 个以上时对不准谁是谁，只报总数。
 - zoom（可选，默认关）：放大再认。没认出东西的地方有动静时，把那一小块裁出来，让同一个模型再认一次（见 Zoomer）。
+- background（可选）：认背景。不写时，模型在显卡上跑、显存至少有 6 GB 就打开，否则不开。再用一个小模型认树、天空、山、水、房子、路、门窗、楼梯这些检测器框不出来的（见 background.py）。
 - second_look（可选，默认关）：再看一眼。把每样新认出的东西裁下来，问本机的看图模型对不对，不对就不报（见 second_look.py）。
 - suspect（可选，默认关）：很小、认不出、但一直在往一个方向挪的东西（比如视频里远处的车），放大裁下来问看图模型
   「这是什么」，回答作为 model 事件发出（trigger 是 "suspect"）。不求及时，every_s 秒最多问一次：
@@ -42,6 +44,7 @@ python -m glance object-test 图片.png ...：用这个模型看截图，打印�
 
 import json
 import re
+import shutil
 import sys
 import threading
 import time
@@ -50,13 +53,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import gpu
+from . import background, gpu, pictures
 from .events import region_label
 from .i18n import tr
 from .second_look import SecondLook, wanted
 from .track import CARRIED, CROWD, ObjectTracker, SuspectWatch, box_changed, camera_moving, change_text, direction_label, fine_gray, look_of, moving_cells, \
     overlap, picture_shift
-from .labels import MODEL_FILES as SIGLIP_FILES, MODEL_NAME as SIGLIP_NAME, Labeler, changed, download, open_session, parse_labels, \
+from .labels import MODEL_FILES as SIGLIP_FILES, MODEL_NAME as SIGLIP_NAME, Labeler, FILE_MB as SIGLIP_MB, changed, download, open_session, parse_labels, \
     scores, thumb
 
 MODELS = {  # 配置里的 model -> (Hugging Face onnx-community 里的仓库, 本地文件夹)
@@ -64,6 +67,7 @@ MODELS = {  # 配置里的 model -> (Hugging Face onnx-community 里的仓库, �
     **{f"dfine-{m}": (f"dfine_{m}_obj365-ONNX", f"dfine-{m}") for m in ("s", "m", "l")},
 }
 MODEL_URL = "https://huggingface.co/onnx-community/{repo}/resolve/main/"
+MODEL_MB = {"nano": 108, "small": 115, "medium": 121, "dfine-s": 42, "dfine-m": 79, "dfine-l": 126}  # 下载前告诉用户有多大
 MODEL_FILES = {  # 本地文件名 -> 仓库里的路径
     "model.onnx": "onnx/model.onnx",  # 不量化，更准（nano 约 110 MB）
     "config.json": "config.json",  # 类别名
@@ -90,6 +94,14 @@ WORDS = (  # D-FINE 没有、但很常见的东西：框是 D-FINE 找到的，�
     "generator", "pipe", "sword", "shield", "axe", "bow and arrow", "cannon", "bomb", "pickaxe", "anvil", "torch", "flashlight",
     "sewing machine", "game controller", "vending machine", "mailbox", "gravestone", "swimming pool", "chandelier", "bookshelf", "curtain",
     "rug", "hourglass", "telescope", "microscope", "syringe", "first aid kit", "jerrycan", "rope", "chain", "coin", "gemstone")
+ANIMALS = frozenset({  # D-FINE 和 WORDS 里的动物：D-FINE 看得出是动物，常叫错是哪一种（它没有山羊、乌龟、狐狸这些），由 SigLIP 在这些里选
+    "dog", "cat", "horse", "penguin", "fish", "goldfish", "bird", "parrot", "duck", "goose", "swan", "chicken", "cow", "yak", "sheep", "bear",
+    "elephant", "monkey", "rabbit", "lion", "zebra", "giraffe", "deer", "antelope", "camel", "pig", "butterfly", "crab", "dolphin", "seal",
+    "donkey", "jellyfish", "shrimp", "lobster", "scallop", "mouse", "alpaca", "llama", "goat", "squirrel", "turtle", "fox", "wolf", "tiger",
+    "leopard", "snake", "frog", "lizard", "crocodile", "kangaroo", "koala", "panda", "rhinoceros", "hippopotamus", "hedgehog", "raccoon",
+    "otter", "owl", "eagle", "peacock", "ostrich", "flamingo", "turkey", "shark", "whale", "octopus", "starfish", "snail", "spider", "bee",
+    "beetle", "dragonfly", "caterpillar", "dinosaur"})
+VEHICLES = frozenset({"car", "truck", "bus", "work vehicle", "ambulance", "fire truck", "formula 1", "tricycle", "crane"})  # 路上的车：两个模型都说是车、只是哪一种不一样时，照检测器的报
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 
@@ -107,6 +119,8 @@ SECOND_SCORE = 0.25  # SigLIP 排第一的名字，D-FINE 自己给的把握也�
 # 下面这些数是 SigLIP 的相似度，在公开照片（Open Images）上挑、换一批照片检查过，再用测试录像验证
 RANK2_GAP, RANK2_LIKE = 0.03, 0.09  # D-FINE 的名字在 SigLIP 那里只排第二：和第一名最多差这么多，而且至少这么像
 CLEAR_LEAD, CLEAR_LIKE = 0.02, 0.11  # D-FINE 把握不够，或者改用它的第二选择：要领先别的名字这么多，而且至少这么像
+ANIMAL_LEAD, ANIMAL_LIKE = 0.02, 0.1  # 动物之间改名：比 D-FINE 说的那种像这么多，而且至少这么像
+SURE, SURE_GAP = 0.8, 0.02  # D-FINE 很有把握：SigLIP 排第几都行，和第一名差得不多就留。装着面的盘子、插着花的盆，SigLIP 说的是里面的东西
 WORD_LEAD, WORD_LIKE = 0.035, 0.128  # 改成 WORDS 里的名字：要比 D-FINE 的所有名字都像，领先这么多，而且至少这么像
 CONFIRM = 2
 MIN_CHANGE = 0.01  # 和上次看的画面相比变化小于 1% 就不跑模型
@@ -121,6 +135,7 @@ PROPOSE_SCORE = 0.3  # 写了 names 时，检测器把握到这么多的框也�
 NAME_SCORE = 0.5  # SigLIP 认为是某个自定义名字的把握至少这么多才改名
 MAX_NAMED = 12  # 每次最多给这么多个框起名（按检测器把握从高到低）；再多的照检测器的结果
 MIN_SIDE = 40  # 框的短边小于这么多像素：SigLIP 看不清（远处的小车会被当成界面、白卡车被改成杯子），不起名也不剔除
+DRAWN = 0.4  # 这种小框里有这么多像素是同一个灰度：是按钮、小图标（公开照片上最多 0.23，网页上被叫成交通标志的按钮都在 0.49 以上）
 SUSPECT_EVERY = 30.0  # 两次问模型「这个小东西是什么」至少隔这么多秒
 SUSPECT_KEEP = 60.0  # 等着问的可疑变化最多留这么多秒，再旧就不问了
 SUSPECT_GAP = 1.0  # 比较前后画面找可疑的小变化，至少隔这么多秒（隔太近，远处的东西看不出在挪）
@@ -139,12 +154,17 @@ WINDOW_SHARE = 0.3  # 它们占屏幕这么大一块时当作误报
 ZOOM_CHECK = 3.0  # 放大后认出的东西停着不动时，隔这么多秒也重新认一次：暗画面里换了场景，看起来也像「没变」
 ZOOM_MISSES = 3
 PAD = 0.1  # 裁框时四边各多留框宽高的 10%，让 SigLIP 看到一点周围
+SMALL, SMALL_PAD = 130, 0.5  # 短边不到这么多像素的框很糊：四边各多留长边的一半，看得到周围才认得出（远处的船、车）
 UI = "(ui)"  # 「这其实是界面/窗口」：赢了就说明检测器认错了，丢掉这个框
 UI_TEXTS = ["a screenshot of a computer program window", "a web page with text",
             "an icon or button of a user interface", "a desktop wallpaper"]
 # 公平原则：自定义名字不能用来认人（敌人、玩家、角色……），否则等于绕开了「不认人」
 PEOPLE = re.compile(r"\b(person|people|persons|player|players|enemy|enemies|human|humans|man|men|woman|women|soldier|soldiers|"
                     r"character|characters|opponent|opponents|npc|npcs|teammate|teammates)\b|人|玩家|敌|角色|队友|对手", re.I)
+
+
+class Stopped(Exception):
+    """插件关掉了，不用再下载。"""
 
 
 def preprocess(bgr: np.ndarray, size: int, normalize: bool = True) -> np.ndarray:
@@ -336,10 +356,19 @@ def parse_replaces(items) -> dict[str, str]:
     return out
 
 
-def crop(bgr: np.ndarray, bbox: list[int]) -> np.ndarray:
-    """按框裁一块，四边各多留 PAD。"""
+def drawn(bgr: np.ndarray, bbox: list[int]) -> bool:
+    """框里大半是同一个颜色：画出来的按钮、图标，不是拍到的东西。"""
+    x, y, w, h = bbox
+    part = bgr[y:y + h, x:x + w]
+    return part.size > 0 and bool(np.bincount(cv2.cvtColor(part, cv2.COLOR_BGR2GRAY).ravel()).max() >= DRAWN * part.shape[0] * part.shape[1])
+
+
+def crop(bgr: np.ndarray, bbox: list[int], small: bool = False) -> np.ndarray:
+    """按框裁一块，四边各多留 PAD；small：框很小时多留一些（见 SMALL）。"""
     x, y, w, h = bbox
     px, py = int(w * PAD), int(h * PAD)
+    if small and min(w, h) < SMALL:
+        px = py = int(max(w, h) * SMALL_PAD)
     return bgr[max(y - py, 0):y + h + py, max(x - px, 0):x + w + px]
 
 
@@ -364,6 +393,7 @@ class Namer:
         self.labeler = labeler or Labeler(labels, model_dir, device, threads)
         self.index = {n: i for i, (n, _) in enumerate(labels)}
         self.words, self.labels = words, [n for n, _ in labels]
+        self.animals = [i for i, n in enumerate(self.labels) if n in ANIMALS]
         self.coco, self.top = len(coco), top  # top > 0：检测器给的名字要排进 SigLIP 心里的前 top 名，否则当作认错（见 _judge）
         self.lock = threading.Lock()  # 和 Detector.lock 一样
 
@@ -377,6 +407,10 @@ class Namer:
         own = float(like[self.index[o["name"]]])
         rank = int((names > own).sum()) + 1
         renamed = {**o, "detector_name": o["name"], "named_by": "siglip"}
+        if o["name"] in ANIMALS and o["score"] >= min_score:
+            best = max(self.animals, key=lambda i: like[i])
+            if like[best] >= max(own + ANIMAL_LEAD, ANIMAL_LIKE, ui):
+                return {**renamed, "name": self.labels[best]}
         if word >= max(first + WORD_LEAD, WORD_LIKE, ui):
             return {**renamed, "name": self.words[int(words.argmax())]}
         if own >= ui:
@@ -384,10 +418,14 @@ class Namer:
                 return o
             if 1 < rank <= self.top and o["score"] >= min_score and own >= max(first - RANK2_GAP, RANK2_LIKE):
                 return o
+            if o["score"] >= SURE and own >= max(first, word) - SURE_GAP:
+                return o
         if rank > 1 and first >= max(own + CLEAR_LEAD, CLEAR_LIKE, ui):
             name = self.labels[int(names.argmax())]
             if o.get("also", {}).get(name, 0) >= SECOND_SCORE:
                 return {**renamed, "name": name}
+        if o["name"] in VEHICLES and max(first, word) >= ui and self.labels[int(like[:-1].argmax())] in VEHICLES:
+            return o
         return None
 
     def name(self, bgr: np.ndarray, objects: list[dict], min_score: float, name_score: float = NAME_SCORE) -> list[dict]:
@@ -395,14 +433,22 @@ class Namer:
         检测器把握低于 min_score 的框，只有被改成自定义名字、或 SigLIP 也这么认为（见 _judge）才留下。"""
         out = []
         look = []
-        for o in objects:  # 小框和排在 MAX_NAMED 之后的：照检测器的结果（replaces 照样换名字）
-            if min(o["bbox"][2], o["bbox"][3]) >= MIN_SIDE and len(look) < MAX_NAMED:
+        for o in objects:  # 小框和排在 MAX_NAMED 之后的：照检测器的结果（replaces 照样换名字）；小框是画出来的图标就丢掉
+            small = min(o["bbox"][2], o["bbox"][3]) < MIN_SIDE
+            if not small and len(look) < MAX_NAMED:
                 look.append(o)
+            elif small and self.top and drawn(bgr, o["bbox"]):
+                continue
             elif o["score"] >= min_score:
                 alias = self.replaces.get(o["name"])
                 out.append({**o, "name": alias, "detector_name": o["name"], "named_by": "replaces"} if alias else dict(o))
         with self.lock:
-            embs = self.labeler.embed([crop(bgr, o["bbox"]) for o in look]) if look else []
+            embs = list(self.labeler.embed([crop(bgr, o["bbox"], small=self.top > 0) for o in look])) if look else []
+            if self.top:  # 小框连着周围看说不准的，再只看框里：杯子、椅子常要这样
+                again = [i for i, o in enumerate(look) if min(o["bbox"][2:]) < SMALL and o["name"] not in EXCLUDED
+                         and not self._judge(o, embs[i], min_score)]
+                for i, emb in zip(again, self.labeler.embed([crop(bgr, look[i]["bbox"]) for i in again]) if again else []):
+                    embs[i] = emb
         for o, emb in zip(look, embs):
             alias = self.replaces.get(o["name"])
             cand = [alias, UI] if alias else [o["name"], *[c for c in self.custom if c not in self.replaces.values()], UI]
@@ -691,8 +737,9 @@ class ObjectsPlugin:
     def __init__(self, options: dict, detector_factory=None, start_thread: bool = True, namer_factory=None,
                  log_dir: Path | None = None, post=None, full: bool = False):
         self.full = full  # 满载档：在显卡上看得更勤
-        on_gpu = gpu.available() and options.get("device") != "cpu"
-        self.model = str(options.get("model") or ("dfine-l" if on_gpu else "nano")).lower()
+        self.on_gpu = gpu.available() and options.get("device") != "cpu"
+        big = self.on_gpu and gpu.room(gpu.OBJECTS_MB)
+        self.model = str(options.get("model") or ("dfine-l" if big else "nano")).lower()
         if self.model not in MODELS:
             raise ValueError(tr("builtin:objects 的 model 只能是 {m}，现在是 {v!r}", "model of builtin:objects must be one of {m}, not {v!r}",
                                 m=" / ".join(MODELS), v=self.model))
@@ -720,9 +767,12 @@ class ObjectsPlugin:
         self.names = parse_names(options["names"]) if options.get("names") else []
         self.replaces = parse_replaces(options.get("names"))
         self.recheck = bool(options.get("recheck", bool(self.names)))
-        self.auto_recheck = "recheck" not in options and not self.names and (not full or self.dfine)  # 日常档（D-FINE 不分档）、模型在显卡上跑时，加载后自动打开
+        self.auto_recheck = "recheck" not in options and not self.names and (not full or self.dfine) and (big or not self.on_gpu)  # 日常档（D-FINE 不分档）、模型在显卡上跑时，加载后自动打开
         self.name_score = float(options.get("name_score", NAME_SCORE))
         self.propose_score = float(options.get("propose_score", PROPOSE_SCORE))
+        self._sizes: dict[Path, int] = {}  # 这次在下载的文件 -> 已经下好多少字节
+        self.failed = ""  # 下载或加载出了什么错
+        self._to_get, self._told, self._told_at = 0, -1, 0.0  # 一共要下载多少 MB；上次报的百分之几、什么时候
         self.siglip_dir = Path(options.get("siglip_dir") or Path("models") / SIGLIP_NAME)
         self.namer_factory = namer_factory or (lambda det: Namer(
             [n for n in dict.fromkeys(det.names.values()) if self.people_apps or n not in EXCLUDED], self.names, self.siglip_dir, self.device, self.threads,
@@ -732,6 +782,13 @@ class ObjectsPlugin:
         self.suspect = SuspectAsker(options["suspect"], log_dir, post, threaded=start_thread) if options.get("suspect") else None
         self.zoom = Zoomer() if options.get("zoom") else None
         self.second = SecondLook(options["second_look"], post) if wanted(options) else None
+        self.want_background = options.get("background")  # 没写（None）：检测模型在显卡上跑才打开
+        if self.want_background is None and self.on_gpu and not big:
+            self.want_background = False
+        self.background_dir = Path(options.get("background_dir") or Path("models") / background.FOLDER)
+        self.background = None  # 加载好的 background.Background
+        self.pictures = None  # 加载好的 pictures.Pictures：每张图整个是什么
+        self.scenery: list[dict] = []  # 上次认出的背景
         self._second_thread: threading.Thread | None = None
         self.raw: list[dict] = []  # 上次认出的，还没经过 second_look
         self.base: list[dict] = []  # 上次整张/分块看到的（不含放大后才认出的）
@@ -741,6 +798,7 @@ class ObjectsPlugin:
         self.app = ""
         self.screen: int | None = None
         self.origins: dict[int, tuple[int, int]] = {}  # 屏幕编号 -> 左上角在虚拟桌面的坐标
+        self.behind: dict[str, dict] = {}  # 每种背景最后一次看到的样子
         self.levels: dict[str, int] = {}  # 已经算数的「看到了什么」：名字 -> 几个（CROWD 个以上都算 CROWD）
         self.flips: dict[str, int] = {}  # 和 levels 不一样的名字 -> 已经连续几次不一样
         self.last_names: str | None = None  # 上一个事件的 names（确切数目）
@@ -803,7 +861,57 @@ class ObjectsPlugin:
             self.ctx.log.info(tr("物体插件：可疑的小变化问了模型 %d 次，报告了 %d 次", "Objects plugin: asked the model about small changes %d times, reported %d"),
                               self.suspect.asked, self.suspect.told)
 
+    def missing(self) -> dict[str, int]:
+        """按现在的设置，还要下载哪些模型：{名字: MB}。"""
+        if not self.download:
+            return {}
+        out = {}
+        if any(not (self.model_dir / n).is_file() for n in MODEL_FILES):
+            out[self.model] = MODEL_MB[self.model]
+        scenery = self.want_background or (self.want_background is None and self.on_gpu)
+        if self.names or self.recheck or (self.auto_recheck and self.on_gpu) or scenery:
+            if mb := sum(size for n, size in SIGLIP_MB.items() if not (self.siglip_dir / n).is_file()):
+                out[SIGLIP_NAME] = mb
+        if scenery and any(not (self.background_dir / n).is_file() for n in background.MODEL_FILES):
+            out[background.FOLDER] = background.SIZE_MB
+        return out
+
+    def _download(self, folder: Path, *where, **kw) -> None:
+        """下载，边下边发 download 事件（图形界面的进度从这里来）。"""
+        def progress(path: Path, size: int) -> None:
+            if self._stop.is_set():
+                raise Stopped
+            self._sizes[path] = size
+            got = min(int(sum(self._sizes.values()) / 1e6), self._to_get)
+            percent, now = 100 * got // max(self._to_get, 1), time.monotonic()
+            if percent != self._told and now - self._told_at >= 1:
+                self._told, self._told_at = percent, now
+                self._tell_download("downloading", got)
+
+        download(folder, *where, log=self.ctx.log.info, progress=progress, **kw)
+
+    def _tell_download(self, state: str, got: int, error: str = "") -> None:
+        text = {"downloading": f"Downloading object models: {got} of {self._to_get} MB", "done": "Object models downloaded",
+                "failed": f"Downloading object models failed: {error}"}[state]
+        self.ctx.emit("download", what="objects", state=state, done_mb=got, total_mb=self._to_get, **({"error": error} if error else {}),
+                      text=text, priority="low")
+
     def load(self) -> bool:
+        """报告下载的开始和结果，中间是 _load。"""
+        need = self.missing()
+        self._to_get = sum(need.values())
+        if need:
+            self.ctx.log.info(tr("物体插件：第一次用，要下载 %s，一共约 %d MB", "Objects plugin: first use, downloading %s, about %d MB in total"), ", ".join(need), self._to_get)
+            self._tell_download("downloading", 0)
+        self.failed = ""
+        ok = self._load()
+        if need and not self._stop.is_set():
+            left = self.missing()
+            broken = bool(left) and bool(self.failed)
+            self._tell_download("failed" if broken else "done", self._to_get - sum(left.values()), self.failed if broken else "")
+        return ok
+
+    def _load(self) -> bool:
         """下载（需要时）并加载模型。失败时写一行提示，返回 False。"""
         missing = [n for n in MODEL_FILES if not (self.model_dir / n).is_file()]
         try:
@@ -813,20 +921,25 @@ class ObjectsPlugin:
                                             "Objects plugin: model files %s missing in %s and download is off"),
                                          self.model_dir, ", ".join(missing))
                     return False
-                download(self.model_dir, MODEL_URL.format(repo=MODELS[self.model][0]), log=self.ctx.log.info, files=MODEL_FILES)
+                self._download(self.model_dir, MODEL_URL.format(repo=MODELS[self.model][0]), files=MODEL_FILES)
             if (self.names or self.recheck) and any(not (self.siglip_dir / n).is_file() for n in SIGLIP_FILES):
                 if not self.download:
                     raise FileNotFoundError(tr("{d} 里缺少 SigLIP 模型文件", "SigLIP model files missing in {d}", d=self.siglip_dir))
-                download(self.siglip_dir, log=self.ctx.log.info)
+                self._download(self.siglip_dir)
             started = time.perf_counter()
             self.detector = self.factory()
             if self.auto_recheck and getattr(self.detector, "device", "CPU") != "CPU":
                 self._auto_recheck()
             elif self.names or self.recheck:
                 self.namer = self._make_namer(self.detector)
+            if self.want_background or (self.want_background is None and getattr(self.detector, "device", "CPU") != "CPU"):
+                self._load_background()
             if self.full and getattr(self.detector, "device", "CPU") != "CPU":
                 self._use_gpu_pace()
+        except Stopped:
+            return False
         except Exception as e:  # 下载断了、文件坏了、缺库：插件不工作，Glance 照常运行
+            self.failed = str(e)
             self.ctx.log.warning(tr("物体插件用不了：%s", "Objects plugin unavailable: %s"), e)
             return False
         self.ctx.log.info(tr("物体插件：模型已加载（%s%s，%s，%.1f 秒），只在本机处理",
@@ -841,11 +954,47 @@ class ObjectsPlugin:
             if any(not (self.siglip_dir / n).is_file() for n in SIGLIP_FILES):
                 if not self.download:
                     return
-                download(self.siglip_dir, log=self.ctx.log.info)
+                self._download(self.siglip_dir)
             self.namer = self._make_namer(self.detector)
             self.recheck = True
+        except Stopped:
+            raise
         except Exception as e:
+            self.failed = str(e)
             self.ctx.log.warning(tr("物体插件：复查用不了，不复查继续认：%s", "Objects plugin: re-check unavailable, going on without it: %s"), e)
+
+    def _load_background(self) -> None:
+        """认背景的模型用不了时照常认东西，只是不认背景。"""
+        try:
+            if self.download:
+                self._download(self.background_dir, background.MODEL_URL, files=background.MODEL_FILES)
+                self._download(self.siglip_dir)
+            self.background = background.Background(self.background_dir, self.siglip_dir, self.device, self.threads)
+            self.pictures = self._make_pictures(self.namer)
+        except Stopped:
+            raise
+        except Exception as e:
+            self.failed = str(e)
+            self.ctx.log.warning(tr("物体插件：认不了背景，只认东西：%s", "Objects plugin: can't recognize backgrounds, objects only: %s"), e)
+
+    def _look_background(self, img: np.ndarray, objects: list[dict]) -> list[dict]:
+        """这张图里的背景；检测器已经认出同名的（比如花）就不重复说。"""
+        if self.background is None:
+            return []
+        names, out = {o["name"] for o in objects}, []
+        for b in self.background.look(img) + (self.pictures.look(img) if self.pictures is not None else []):
+            if b["name"] not in names and (not self.classes or b["name"] in self.classes):
+                names.add(b["name"])
+                out.append(b)
+        return out
+
+    def _make_pictures(self, namer):
+        """认「这张图是什么」要和很多名字比，用 D-FINE 起名时现成的那几百个；没有它们（nano、没开复查）就不认。"""
+        if namer is None or not self.dfine or not getattr(namer, "words", None):
+            return None
+        names = namer.labels[:namer.coco + len(namer.words)]
+        vocab = {n: namer.labeler.text_embs[i] for i, n in enumerate(names) if n not in EXCLUDED}
+        return pictures.Pictures(self.siglip_dir, vocab, self.device, self.threads)
 
     def _make_namer(self, detector):
         namer = self.namer_factory(detector)
@@ -873,13 +1022,20 @@ class ObjectsPlugin:
         try:
             if not self.load():
                 return
+            fails = 0
             while not self._stop.is_set():
                 started = time.monotonic()
-                self.step()
-                self._wake.wait(max(self.every - (time.monotonic() - started), 0))
+                try:
+                    self.step()
+                    fails = 0
+                except Exception as e:  # 这一次没看成：歇一会儿再看，越错歇得越久
+                    fails += 1
+                    self.ctx.log.warning(tr("物体插件：出错了，稍后再试：%s", "Objects plugin: error, trying again soon: %s"), e)
+                    self._stop.wait(min(2 ** fails, 60))
+                self._wake.wait(max(self.every * self.ctx.slower() - (time.monotonic() - started), 0))
                 self._wake.clear()
         finally:  # 运行中途也会被关掉（AI 自动）：CPU 上的模型马上放掉内存；显卡上的留着下次用（见 gpu.py）
-            self.detector = self.namer = None
+            self.detector = self.namer = self.background = self.pictures = None
 
     def step(self) -> None:
         """看一次画面（测试里直接调用它）。"""
@@ -929,19 +1085,20 @@ class ObjectsPlugin:
             else:
                 self.raw = detect_tiled(self.detector, img, self.tiles, self.min_score, self.classes, people)
             self.base = self.raw = [o for o in self.raw if not whole_window(o, width, height)]
+            self.scenery = self._look_background(img, self.raw)
         if self.second is not None:  # 画面没变也要过一遍：看图模型可能刚回答
             self.base = self.second.filter(img, self.raw, crop)
         zoomed = self._zoom(img, gray, origin, people) if self.zoom is not None else []
-        if still and not zoomed and (self.last is None or len(self.last[0]) == len(self.base[:MAX_OBJECTS])):
+        if still and not zoomed and (self.last is None or len(self.last[0]) == len(self.base[:MAX_OBJECTS]) + len(self.scenery)):
             # 画面没变，也没有放大后才认出的东西：不跑模型，结果和上次一样。新结果还在确认中时，这也算一次确认
             if self.last is not None and (self.flips or self.held or self.held_set or (self.tracker is not None and self.tracker.pending())):
                 self._decide(*self.last, app, screen, origin, (width, height))
             return
-        objects = self.base[:MAX_OBJECTS] + zoomed
+        objects = self.base[:MAX_OBJECTS] + zoomed + self.scenery
         ms = int((time.perf_counter() - started) * 1000)
         self.runs += 1
         self.total_ms += ms
-        looks = [look_of(img, o["bbox"]) for o in objects] if self.tracker is not None and self.tracker.fast else None
+        looks = [look_of(img, o["bbox"]) for o in objects if not o.get("background")] if self.tracker is not None and self.tracker.fast else None
         self.last = (objects, ms, looks)
         self._decide(objects, ms, looks, app, screen, origin, (width, height), shift, camera)
 
@@ -968,7 +1125,7 @@ class ObjectsPlugin:
         found = detect_tiled(detector, img, tiles, self._look_score() if namer is not None else self.min_score, self.classes, people)
         if namer is not None:
             found = namer.name(img, found, self.min_score, self.name_score)
-        return found[:MAX_OBJECTS], ""
+        return found[:MAX_OBJECTS] + self._look_background(img, found), ""
 
     def _pan(self, gray: np.ndarray) -> tuple[tuple[float, float], bool]:
         """(画面整体平移了多少, 是不是镜头在动但不是简单的平移)。看得勤时，镜头慢慢转，每次只差一两个像素、看不出来，所以和一张旧一点的比，攒够了再扣。"""
@@ -983,8 +1140,9 @@ class ObjectsPlugin:
 
     def _forget(self) -> None:
         self.levels, self.flips, self.last_thumb, self.last, self.last_names = {}, {}, None, None, None
+        self.behind = {}
         self.last_gray = self.pan_from = None
-        self.base = self.raw = []
+        self.base = self.raw = self.scenery = []
         self.held, self.held_set, self.told_at = [], False, float("-inf")
         self.named_at, self.new_kind = {}, False
         if self.zoom is not None:
@@ -1013,7 +1171,8 @@ class ObjectsPlugin:
 
     def _decide(self, objects: list[dict], ms: int, looks: list | None, app: str, screen: int | None, origin: tuple[int, int],
                 size: tuple[int, int], shift: tuple[float, float] = (0.0, 0.0), camera: bool = False) -> None:
-        changes = self.tracker.update(objects, *size, shift, self.ctx.now(), self.people, camera, looks) if self.tracker is not None else []
+        things = [o for o in objects if not o.get("background")]  # 背景不编号、不跟踪：镜头一动，它们的框就跟着变
+        changes = self.tracker.update(things, *size, shift, self.ctx.now(), self.people, camera, looks) if self.tracker is not None else []
         new_set = self._count(objects)
         self.held, self.held_set = net_changes(self.held + changes), self.held_set or new_set
         if not self.held and not self.held_set:
@@ -1060,6 +1219,10 @@ class ObjectsPlugin:
         3 个以上只算「很多」：车流里车的数目每次都在变（11、8、9……），按确切数目比就永远确认不了。"""
         now: dict[str, int] = {}
         for o in objects:
+            if o.get("background"):
+                self.behind[o["name"]] = o
+            else:
+                self.behind.pop(o["name"], None)
             now[o["name"]] = min(now.get(o["name"], 0) + 1, CROWD)
         news = False
         for name in {*now, *self.levels, *self.flips}:
@@ -1089,12 +1252,30 @@ class ObjectsPlugin:
             here = [o for o in objects if o["name"] == name]
             if name in self.flips or name not in self.levels:
                 here = [{k: v for k, v in o.items() if k not in ("id", "followed")} for o in tracked if o["name"] == name]
+                if not here and name in self.behind and name in self.levels:  # 背景不跟踪：漏看一次，照上次看到的说
+                    here = [self.behind[name]]
             out += here
-        return sorted(out, key=lambda o: (-o["score"], o["name"]))
+        return sorted(out, key=lambda o: (bool(o.get("background")), -o["score"], o["name"]))  # 背景排在后面
 
 
 def _move(bbox: list[int], origin: tuple[int, int]) -> list[int]:
     return [bbox[0] + origin[0], bbox[1] + origin[1], bbox[2], bbox[3]]
+
+
+def download_size(argv: list[str]) -> int:
+    """python -m glance download-size objects second_look：开这些功能要先下载多少。最后一行是 JSON，图形界面用它（界面自己不碰显卡）。"""
+    from . import second_look, selection
+
+    config = selection.read_config()
+    options = next((p.get("options") or {} for p in config.get("plugins") or [] if isinstance(p, dict) and p.get("name") == "builtin:objects"), {})
+    out = {"mb": 0, "small": False, "free_mb": shutil.disk_usage(".").free // 10**6}
+    if "objects" in argv:
+        plugin = ObjectsPlugin({k: v for k, v in options.items() if k not in ("second_look", "suspect")}, start_thread=False, full=config.get("power") == "full")
+        out["mb"], out["small"] = sum(plugin.missing().values()), plugin.model == "nano"
+    if "second_look" in argv:
+        out["mb"] += second_look.download_mb(options)
+    print(json.dumps(out))
+    return 0
 
 
 def object_test(argv: list[str]) -> int:
@@ -1113,6 +1294,7 @@ def object_test(argv: list[str]) -> int:
     parser.add_argument("--tiles", type=int, default=None, help=tr("切成几×几块再看（1 = 只看整张）", "Also look at N×N tiles (1 = whole picture only)"))
     parser.add_argument("--people", action="store_true", help=tr("也看人（和 people_apps 一样）", "Also detect people (like people_apps)"))
     parser.add_argument("--recheck", action="store_true", help=tr("用 SigLIP 再看一眼每个框，剔除其实是界面的框", "Re-check each box with SigLIP and drop boxes that are really UI"))
+    parser.add_argument("--background", action="store_true", help=tr("也认背景：树、天空、房子……", "Also recognize backgrounds: trees, sky, buildings..."))
     parser.add_argument("--no-names", action="store_true", help=tr("不用配置里的 names", "Ignore names from the config"))
     parser.add_argument("--config", default=None, help=tr("配置文件（默认 glance-config.json）", "config file (default glance-config.json)"))
     args = parser.parse_args(argv)
@@ -1126,6 +1308,8 @@ def object_test(argv: list[str]) -> int:
         options["recheck"] = True
     if args.no_names:
         options.pop("names", None)
+    if args.background:
+        options["background"] = True
     if args.people:
         options["people_apps"] = ["object-test"]
     try:
@@ -1141,6 +1325,11 @@ def object_test(argv: list[str]) -> int:
         if any(not (plugin.siglip_dir / n).is_file() for n in SIGLIP_FILES):
             download(plugin.siglip_dir, log=print)
         namer = plugin._make_namer(detector)
+    if plugin.want_background or (plugin.want_background is None and detector.device != "CPU"):
+        download(plugin.background_dir, background.MODEL_URL, log=print, files=background.MODEL_FILES)
+        download(plugin.siglip_dir, log=print)
+        plugin.background = background.Background(plugin.background_dir, plugin.siglip_dir, plugin.device, plugin.threads)
+        plugin.pictures = plugin._make_pictures(namer)
     print(tr("设备：{d}", "Device: {d}", d=detector.device) + (tr("，SigLIP 起名/复查：开", ", SigLIP naming/recheck: on") if namer else ""))
     for path in args.images:
         img = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)  # 支持中文路径
@@ -1156,6 +1345,7 @@ def object_test(argv: list[str]) -> int:
                        not any(k["bbox"] == o["bbox"] for k in objects)]
         else:
             objects, dropped = detect_tiled(detector, img, plugin.tiles, plugin.min_score, plugin.classes, args.people), []
+        objects = objects + plugin._look_background(img, objects)
         ms = (time.perf_counter() - started) * 1000
         print(f"{path}  ({ms:.0f} ms)  {summary(objects) or '-'}")
         for o in objects:

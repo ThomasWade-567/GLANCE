@@ -46,7 +46,7 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PW_RENDERFULLCONTENT = 2  # 让 PrintWindow 也能截到用显卡画的内容（浏览器、部分游戏）
 
 _api = None
-_EnumProc = None
+_EnumProc = _MonitorProc = None
 
 
 def _load():
@@ -64,9 +64,10 @@ def _load():
     except (AttributeError, OSError):
         pass
 
-    global _EnumProc
+    global _EnumProc, _MonitorProc
     H = wintypes.HWND
     _EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, H, wintypes.LPARAM)
+    _MonitorProc = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
     user32.EnumWindows.argtypes = [_EnumProc, wintypes.LPARAM]
     for name in ("IsWindow", "IsWindowVisible", "IsIconic", "GetWindowTextLengthW"):
         getattr(user32, name).argtypes = [H]
@@ -108,6 +109,10 @@ def _load():
     user32.GetClassNameW.argtypes = [H, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClientRect.argtypes = [H, ctypes.POINTER(wintypes.RECT)]
     user32.ClientToScreen.argtypes = [H, ctypes.POINTER(wintypes.POINT)]
+    user32.EnumDisplayMonitors.argtypes = [P, P, _MonitorProc, wintypes.LPARAM]
+    user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    user32.OpenInputDesktop.restype = P
+    user32.CloseDesktop.argtypes = [P]
     _api = (user32, kernel32, dwmapi, gdi32)
     return _api
 
@@ -344,6 +349,16 @@ class _BitmapInfo(ctypes.Structure):
     ]
 
 
+def _drawn_scale(win: Window) -> float:
+    """窗口自己画的大小 ÷ 屏幕上看到的大小。不管屏幕缩放的老程序由 Windows 代为放大，在 150% 的屏幕上是 1/1.5；其他窗口是 1。"""
+    screen = screen_scale({"left": win.rect[0], "top": win.rect[1], "width": win.rect[2] - win.rect[0], "height": win.rect[3] - win.rect[1]})
+    try:
+        own = _load()[0].GetDpiForWindow(win.hwnd)
+    except AttributeError:  # Windows 10 1607 以前没有这个功能
+        return 1.0
+    return own * 100 / 96 / screen if own and screen else 1.0
+
+
 def grab_window(win: Window) -> np.ndarray | None:
     """只截这一个窗口自己的画面（BGR），大小和 win.rect 一致。
 
@@ -358,6 +373,9 @@ def grab_window(win: Window) -> np.ndarray | None:
     w, h = outer.right - outer.left, outer.bottom - outer.top
     if w <= 0 or h <= 0:
         return None
+    full, scale = (w, h), _drawn_scale(win)
+    if abs(scale - 1) > 0.01:
+        w, h = max(round(w * scale), 1), max(round(h * scale), 1)
 
     win_dc = user32.GetWindowDC(win.hwnd)
     mem_dc = gdi32.CreateCompatibleDC(win_dc)
@@ -380,6 +398,10 @@ def grab_window(win: Window) -> np.ndarray | None:
         user32.ReleaseDC(win.hwnd, win_dc)
 
     bgra = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)
+    if (w, h) != full:
+        import cv2  # 很少用到，用到再加载
+
+        bgra = cv2.resize(bgra, full, interpolation=cv2.INTER_LINEAR)
     l, t, r, b = win.rect
     crop = bgra[max(t - outer.top, 0) : b - outer.top, max(l - outer.left, 0) : r - outer.left]
     return np.ascontiguousarray(crop[:, :, :3])  # BGRA -> BGR
@@ -394,6 +416,61 @@ def window_gone(hwnd: int) -> bool:
 def foreground_hwnd() -> int:
     """当前前台窗口（正在用的那个）的编号，没有时返回 0。"""
     return _load()[0].GetForegroundWindow() or 0
+
+
+def screen_layout() -> list[Rect]:
+    """现在接着的每块屏幕的位置和大小，不管顺序。很快，可以经常问。"""
+    user32, out = _load()[0], []
+
+    def add(_handle, _dc, rect, _data):
+        r = rect.contents
+        out.append((r.left, r.top, r.right, r.bottom))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, _MonitorProc(add), 0)
+    return sorted(out)
+
+
+class _SessionInfo(ctypes.Structure):
+    """WTSINFOEXW 的开头几项，后面的用不到。"""
+
+    _fields_ = [("level", wintypes.DWORD), ("pad", wintypes.DWORD), ("session", wintypes.ULONG), ("state", ctypes.c_int),
+                ("flags", wintypes.LONG)]
+
+
+def session_locked() -> bool:
+    """Windows 自己记的「锁着没有」。查不到算没锁。"""
+    try:
+        wts = ctypes.WinDLL("wtsapi32")
+        query, free = wts.WTSQuerySessionInformationW, wts.WTSFreeMemory
+        query.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
+        free.argtypes, free.restype = [ctypes.c_void_p], None
+        data, size = ctypes.c_void_p(), wintypes.DWORD()
+        if not query(None, 0xFFFFFFFF, 25, ctypes.byref(data), ctypes.byref(size)):  # 这台电脑、自己的会话、WTSSessionInfoEx
+            return False
+        try:
+            if size.value < ctypes.sizeof(_SessionInfo):
+                return False
+            return ctypes.cast(data, ctypes.POINTER(_SessionInfo))[0].flags == 0  # 0 = 锁着，1 = 没锁，-1 = 不知道
+        finally:
+            free(data)
+    except (AttributeError, OSError):
+        return False
+
+
+def desktop_locked() -> bool:
+    """锁屏、权限确认框等：这时截不了屏。
+
+    两样都要查：锁屏最外面那一层（显示时间的那张图）还在普通桌面上，只看桌面查不出来；权限确认框则不算锁屏。
+    """
+    if session_locked():
+        return True
+    user32 = _load()[0]
+    desktop = user32.OpenInputDesktop(0, False, 1)  # 1 = DESKTOP_READOBJECTS
+    if not desktop:
+        return True
+    user32.CloseDesktop(desktop)
+    return False
 
 
 def app_at(windows: list[Window], x: int, y: int, keeps=None) -> str:

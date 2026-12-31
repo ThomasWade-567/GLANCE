@@ -176,6 +176,14 @@ class Ollama(Provider):
         """让 Ollama 下载这个模型，下完才返回。"""
         self._post(f"{self.base_url}/api/pull", {"model": self.model, "stream": False}, {}, timeout)
 
+    def have(self, timeout: float = 3) -> list[str]:
+        """已经下载好的模型。Ollama 没开时是空的。"""
+        try:
+            with _NO_PROXY.open(f"{self.base_url}/api/tags", timeout=timeout) as resp:
+                return [str(m.get("name")) for m in json.loads(resp.read().decode("utf-8")).get("models") or []]
+        except (OSError, ValueError, AttributeError):
+            return []
+
     def unload(self, timeout=30):
         # keep_alive 为 0：马上从显存里卸载（Ollama 的官方用法）
         self._post(f"{self.base_url}/api/chat", {"model": self.model, "messages": [], "keep_alive": 0}, {}, timeout)

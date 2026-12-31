@@ -105,6 +105,38 @@ def test_features_tool():
     assert "starting" in m.call("features", {"objects": False}) and f.on["objects"]
 
 
+def test_says_why_nothing_is_seen_without_the_chosen_monitor():
+    m, ctx, ocr = make()
+    m.on_event({"type": "lifecycle", "state": "waiting", "detail": "x", "ts": T0})
+    for name, args in (("screen_now", {}), ("read_screen", {}), ("ask", {"question": "?"}), ("verify", {"text": "a"}), ("look_at", {"x": 1, "y": 1}),
+                       ("look_back", {}), ("wait_for", {"text": "a", "timeout_s": 5})):
+        assert m.call(name, args) == mcp.NO_MONITOR
+    assert ocr.calls == 0 and ctx.grabs == []
+    assert m.call("recent_events", {}).startswith(mcp.NO_MONITOR + "\n")
+    m.on_event({"type": "lifecycle", "state": "start", "screens": SCREENS, "ts": T0})
+    assert "2560x1440" in m.call("screen_now", {}) and mcp.NO_MONITOR not in m.call("recent_events", {})
+
+
+def test_an_old_picture_is_not_given_as_the_present_while_the_pc_is_locked():
+    m, ctx, ocr = make()
+    locked = [True]
+    m._locked = lambda: locked[0]
+    for name, args in (("screen_now", {}), ("read_screen", {}), ("ask", {"question": "?"}), ("verify", {"text": "a"}), ("look_at", {"x": 1, "y": 1}),
+                       ("look_back", {}), ("wait_for", {"text": "a", "timeout_s": 5})):
+        assert m.call(name, args) == mcp.LOCKED
+    assert ocr.calls == 0 and ctx.grabs == []
+    assert m.call("recent_events", {}).startswith(mcp.LOCKED + "\n")
+    locked[0] = False
+    assert mcp.LOCKED not in m.call("screen_now", {}) and mcp.LOCKED not in m.call("recent_events", {})
+
+
+def test_wait_says_when_the_pc_was_locked_meanwhile():
+    m, _, _ = make()
+    answers = [False, True]
+    m._locked = lambda: answers.pop(0)
+    assert m.call("wait_for", {"types": ["text"], "timeout_s": 0.05}).startswith(mcp.LOCKED + "\n")
+
+
 def test_features_go_back_when_every_assistant_left():
     m, f, turned, told = with_features()
     m.check_clients()
@@ -280,7 +312,7 @@ def test_http_api_and_stdio_server():
             assert replies[0]["error"]["code"] == -32601  # 新客户端据此退回 initialize
             assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
             assert replies[1]["result"]["capabilities"]["experimental"] == {"claude/channel": {}}
-            assert [t["name"] for t in replies[2]["result"]["tools"]] == ["screen_now", "read_screen", "recent_events", "ask", "wait_for", "verify", "look_at", "look_back", "watch", "watches", "search_history", "features"]
+            assert [t["name"] for t in replies[2]["result"]["tools"]] == ["screen_now", "read_screen", "recent_events", "ask", "wait_for", "verify", "look_at", "look_back", "watch", "watches", "follow", "search_history", "features"]
             assert replies[3]["result"] == {"content": [{"type": "text", "text": "model guess (may be wrong; check facts with read_screen): 在看记事本"}], "isError": False}
             assert replies[4]["error"]["code"] == -32602
             assert replies[5]["error"]["code"] == -32700
@@ -427,6 +459,32 @@ def test_read_screen_also_finds_uia_controls():
     assert "(200,120) text 显示为 5,535 (read 2 s ago)" in out and "显示为 0" not in out  # 同一个位置的旧值不列
     assert "别的" not in out and "toggle 显示为 开关 [on]" in out
     assert "UI controls" not in p.read_screen()  # 不搜字时不列控件
+
+
+def test_read_screen_lists_icons():
+    """没有文字的图标：Windows 说得出名字的用它的，说不出的写模型猜的；contains 也找图标。"""
+    from tests.test_ui_icons import draw
+
+    p, ctx, ocr = make()
+    ocr.read = lambda img: []
+    ctx.grab = lambda **k: draw()
+    p.on_event({"type": "focus", "app": "a.exe", "screen": 1, "ts": T0 - 30})
+    ctx.events = [{"type": "uia", "app": "a.exe", "role": "button", "name": "新建标签页", "bbox": [304, 404, 32, 32], "ts": T0 - 5},
+                  {"type": "uia", "app": "a.exe", "role": "button", "name": "太大的一块", "bbox": [300, 400, 600, 400], "ts": T0 - 5},
+                  {"type": "uia", "app": "a.exe", "role": "button", "name": "形状", "bbox": [464, 404, 32, 32], "ts": T0 - 5},
+                  {"type": "uia", "app": "a.exe", "role": "button", "name": "看不见的按钮", "bbox": [456, 404, 8, 32], "ts": T0 - 5}]
+    pic = draw()
+    pic[12:28, 172:176] = pic[12:16, 172:188] = pic[24:28, 180:190] = 60  # 模型不认识的图案
+    ctx.grab = lambda **k: pic
+    out = p.read_screen()
+    line = out.splitlines()[-1]
+    assert line.startswith("icons without text") and "新建标签页 (uia; looks like add)" in line and "太大" not in line, out
+    assert "(480,420) 形状 (uia" in line and "看不见" not in line, out  # 只有 Windows 说得出名字；什么都没画的不列
+    assert "close (guess " in line and "(360,4" in line, out  # 窗口左上角 (300,400) 加上图里的位置
+    out = p.read_screen(contains="menu")
+    assert "menu (guess" in out and "close" not in out
+    assert "icons" not in p.read_screen(contains="没有的东西")
+    assert "icons" not in make(icons=False)[0].read_screen()
 
 
 def test_verify():
@@ -638,3 +696,20 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("通过", name)
+
+
+def test_table_is_given_row_by_row():
+    from glance.layout import Line
+
+    cells = [("Rocket", "Financials", "1985"), ("Rockwell Automation", "Industrials", "1903"), ("Roivant", "Health Care", "2014"), ("Rollins, Inc.", "IT", "1948")]
+    lines = [Line(t, x, 20 + i * 24, x + 8 * len(t), 40 + i * 24, 0.99) for i, r in enumerate(cells) for x, t in zip((30, 200, 330), r)]
+    p, _, ocr = make()
+    ocr.read = lambda img: list(lines)
+    out = p.read_screen()
+    assert ", 4 lines" in out and " | x=" in out and "Rows of a table" in out
+    assert [ln.split("Rockwell Automation")[1] for ln in out.splitlines() if "Rockwell" in ln] == [f" | x={300 + 330 - 86} Industrials | x={300 + 346} 1903"]
+    assert "Rocket" not in p.read_screen(contains="health") and "Roivant" in p.read_screen(contains="health")  # 搜到一格，给整行
+
+    events = [{"type": "text", "ts": T0, "app": "a.exe", "text": ln.text, "confidence": 0.9, "bbox": [ln.left, ln.top, ln.width, ln.height]} for ln in lines]
+    told = mcp.table_events([*events, {**events[0], "ts": T0 + 1, "text": "别的"}])
+    assert [e["text"] for e in told] == [" | ".join(r) for r in cells] + ["别的"]

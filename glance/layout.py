@@ -16,8 +16,12 @@ OCR 是一行一行识别的。桌面图标名、网页段落、聊天气泡太�
    - 上一行不比下一行窄（折行时上一行总是先写满）；
    - 上一行不能以句号、冒号、括号等结尾。
    这样代码、命令行输出这类「一行一句」的内容不会被连成一大段。看得出是等宽字体的英文，一律不合并。
+
+表格、文件列表里的格子，单看两行和折行的段落一样，要整列一起看（table_cells）：上下对齐、行距一样的几行是一列，
+列里长短不一、没写满就换行的，是一格一格的，左右、上下都不拼。table_rows 再把同一行的格子放在一起给 AI 看。
 """
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 
 MAX_HEIGHT_RATIO = 1.6
@@ -41,6 +45,14 @@ MAX_HOLE = 3  # 一行里两段之间最多隔行距的这么多倍（约 6 个�
 TALL = 1.4  # 比平常的框高出这么多倍，是上下两行读到一起了
 BROKEN_SHARE = 0.15  # 至少这么多行被切成几段，才整片按行重读
 LOWER = 0.05  # OCR 的框偏上这么多行距：不往下挪一点，下划线会被切掉
+MIN_ROWS = 3  # 至少这么多行上下对齐、行距一样，才算一列
+COLUMN_OFF = 0.4  # 一列里上下两行的左边（右边、中间）最多差行高的这么多倍
+ROW_STEP = 3.0  # 上下两行的中间最多隔行高的这么多倍
+STEP_OFF = 0.2  # 一列里的行距最多差行高的这么多倍
+SAME_ROW = 0.35  # 两列里的两格，中间的高度最多差行高的这么多倍，算同一行
+FULL = 0.93  # 上一行加上下一行的第一个词，还不到最宽那行的这么多倍：明明放得下，不是折行
+BESIDE = 1.5  # 左右两段隔不到行高的这么多倍：是同一行字被切开的
+RAGGED = 0.3  # 一列里这么多行都没写满就换了行：是一格一格的，不是段落
 LINE_END = tuple("。！？；：.!?;:)）]】}\"”'’")
 
 
@@ -68,7 +80,8 @@ class Line:
         return (self.left + self.right) / 2
 
 
-def should_merge(upper: Line, lower: Line, pitch: float = 0.0) -> bool:
+def should_merge(upper: Line, lower: Line, pitch: float = 0.0, whole: bool = True) -> bool:
+    """whole：上一行到头了、下一行从头开始（一行字没有被切成几段）。"""
     h_small, h_big = sorted((upper.height, lower.height))
     if h_small <= 0 or h_big / h_small > MAX_HEIGHT_RATIO:
         return False
@@ -84,7 +97,7 @@ def should_merge(upper: Line, lower: Line, pitch: float = 0.0) -> bool:
         and left_offset >= MIN_CENTER_LEFT_OFFSET * h
     ):
         return True  # 明显是居中排版（图标名、标题）
-    if left_offset > MAX_LEFT_OFFSET * h:
+    if left_offset > MAX_LEFT_OFFSET * h or not whole:
         return False
     # 左对齐：要像段落折行
     if sum(0.5 if c.isascii() else 1 for c in upper.text) < MIN_WRAP_CHARS or upper.text.endswith(LINE_END):
@@ -182,15 +195,137 @@ def broken_rows(lines: list[Line]) -> list[tuple[int, int, int, int, str]]:
     return sorted(out, key=lambda r: r[1])
 
 
+def _middle(line: Line) -> float:
+    return (line.top + line.bottom) / 2
+
+
+def _first_word(line: Line) -> float:
+    """这一行的第一个词大约多宽（中文是一个字）。"""
+    def size(text):
+        return sum(1 if _is_cjk(c) else 0.5 for c in text)
+
+    n = 1
+    while not _is_cjk(line.text[:1]) and n < len(line.text) and not line.text[n].isspace() and not _is_cjk(line.text[n]):
+        n += 1
+    return line.width * size(line.text[:n]) / max(size(line.text), 0.5)
+
+
+def _columns(lines: list[Line]) -> list[list[Line]]:
+    """左边（或右边、中间）对齐、行距一样的几行：一列。段落、列表、表格里的一列都算。"""
+    out = []
+    order = sorted(lines, key=_middle)
+    for side in ("left", "right", "center_x"):
+        growing: list[list] = []  # [对齐的位置, 最后一行的中间, 最后一行的高, 第一行的中间, 各行]
+        for line in order:
+            at, mid, h = getattr(line, side), _middle(line), line.height
+            growing = [c for c in growing if mid - c[1] <= ROW_STEP * c[2]]
+            for col in growing:
+                if abs(at - col[0]) > COLUMN_OFF * h:
+                    continue
+                step, n = mid - col[1], len(col[4])
+                usual = (col[1] - col[3]) / (n - 1) if n > 1 else step
+                if abs(step - usual) <= STEP_OFF * h and step > 0.5 * h and max(h, col[2]) <= MAX_HEIGHT_RATIO * min(h, col[2]):
+                    col[0], col[1], col[2] = at, mid, h
+                    col[4].append(line)
+                    if n + 1 == MIN_ROWS:
+                        out.append(col[4])
+                    break
+            else:
+                growing.append([at, mid, h, mid, [line]])
+    return out
+
+
+def _is_cells(col: list[Line]) -> bool:
+    """长短不一、没写满就换行，或者多半是数字：是一格一格的。折行的段落不会这样。"""
+    widest = max(l.width for l in col)
+    early = sum(a.width + _first_word(b) < FULL * widest for a, b in zip(col, col[1:]))
+    return early >= RAGGED * (len(col) - 1) or sum(2 * sum(c.isdigit() for c in l.text) >= sum(c.isalnum() for c in l.text) for l in col) > len(col) / 2
+
+
+def table_cells(lines: list[Line]) -> tuple[set, set]:
+    """表格、文件列表里的格子：返回 (左右两格, 上下两格)，都是 (id, id)，不能拼成一句。只看位置和长短，不看有没有画线。"""
+    beside, above = set(), set()
+    row_of, row, start = {}, 0, None  # 每行字在第几行：中间的高度差不多的是同一行
+    for line in sorted(lines, key=_middle):
+        if start is None or _middle(line) - start > SAME_ROW * line.height:
+            row, start = row + 1, _middle(line)
+        row_of[id(line)] = row
+    columns = [({row_of[id(l)]: id(l) for l in c}, _is_cells(c)) for c in _columns(lines)]
+    for i, (a, a_cells) in enumerate(columns):
+        if a_cells:
+            above.update(zip(a.values(), list(a.values())[1:]))
+        for b, b_cells in columns[i + 1:]:
+            if not (a_cells or b_cells):
+                continue
+            both = [r for r in a if r in b and a[r] != b[r]]
+            if len(both) < MIN_ROWS:
+                continue
+            beside.update((a[r], b[r]) for r in both)
+            beside.update((b[r], a[r]) for r in both)
+            for col in (a, b):  # 中间有的行里另一列是空的，也算
+                cells = [col[r] for r in col if both[0] <= r <= both[-1]]
+                above.update(zip(cells, cells[1:]))
+    return beside, above
+
+
+def table_rows(lines: list[Line]) -> list[list[Line]]:
+    """给 AI 看时：表格里同一行的格子放在一起（从左到右），别的字各自一行；从上到下，顺序照 lines。"""
+    links: dict[int, list[int]] = {}
+    for a, b in table_cells(lines)[0]:
+        links.setdefault(a, []).append(b)
+    row_of: dict[int, list[Line]] = {}
+    out: list[list[Line]] = []
+    for line in lines:
+        row = next((row_of[k] for k in links.get(id(line), ()) if k in row_of), None)
+        if row is None:
+            out.append(row := [])
+        row.append(line)
+        row_of[id(line)] = row
+    # 没对齐的格子（别的行里那一列是空的）：高度一样、又在表格的宽度里，也放进那一行
+    spans = [(min(l.left for l in r), max(l.right for l in r)) for r in out if len(r) > 1]
+    whole: list[list[Line]] = []
+    for row in out:
+        home = next((o for o in whole if len(o) + len(row) > 2 and _fits_in(row, o, spans)), None)
+        if home is None:
+            whole.append(row)
+        else:
+            home += row
+    return [sorted(r, key=lambda l: l.left) for r in whole]
+
+
+def _fits_in(row: list[Line], other: list[Line], spans: list[tuple[int, int]]) -> bool:
+    a = row[0]
+    if not any(abs(_middle(x) - _middle(y)) <= SAME_ROW * min(x.height, y.height) for x in row for y in other):
+        return False
+    left, right = min(l.left for l in row + other), max(l.right for l in row + other)
+    room = SAME_ROW * a.height
+    return (any(l - room <= left and right <= r + room for l, r in spans)
+            and all(x.right <= y.left + room or x.left >= y.right - room for x in row for y in other))
+
+
+def _row_ends(lines: list[Line]) -> tuple[set, set]:
+    """(右边没有紧跟着字的行, 左边没有紧跟着字的行) 的 id。一行字被切成几段时，中间那几段不是折行的地方。"""
+    ends, starts = {id(l) for l in lines}, {id(l) for l in lines}
+    order = sorted(lines, key=lambda l: l.left)
+    lefts = [l.left for l in order]
+    for a in lines:
+        for b in order[bisect_left(lefts, a.right):bisect_right(lefts, a.right + BESIDE * a.height)]:
+            if b.left - a.right <= BESIDE * b.height and abs(_middle(a) - _middle(b)) <= SAME_ROW * min(a.height, b.height):
+                ends.discard(id(a))
+                starts.discard(id(b))
+    return ends, starts
+
+
 def merge_lines(lines: list[Line]) -> list[Line]:
     """把属于同一段的行合并，返回合并后的列表（按从上到下排序）。"""
     # 第一步：同一行的词拼起来
     rows: list[list[Line]] = []
     sure = sorted(l.pitch for l in lines if l.pitch)  # 整行重读时已经看清是等宽字体
     pitch = sure[len(sure) // 2] if sure else mono_pitch(lines)
+    beside = set() if pitch else table_cells(lines)[0]  # 代码、命令行里空格对齐的，照旧拼成整行
     for line in sorted(lines, key=lambda l: l.left):
         for row in rows:
-            if same_row(row[-1], line, pitch):
+            if (id(row[-1]), id(line)) not in beside and same_row(row[-1], line, pitch):
                 row.append(line)
                 break
         else:
@@ -198,10 +333,12 @@ def merge_lines(lines: list[Line]) -> list[Line]:
     lines = [_join(r, sep=" ") for r in rows]
 
     # 第二步：上下折行的行拼起来
+    above = table_cells(lines)[1]
+    ends, starts = _row_ends(lines)
     groups: list[list[Line]] = []
     for line in sorted(lines, key=lambda l: (l.top, l.left)):
         # 找一个「最后一行」正好在它上面、且符合合并条件的组，选最近的那个
-        candidates = [g for g in groups if should_merge(g[-1], line, pitch)]
+        candidates = [g for g in groups if (id(g[-1]), id(line)) not in above and should_merge(g[-1], line, pitch, id(g[-1]) in ends and id(line) in starts)]
         if candidates:
             best = min(candidates, key=lambda g: line.top - g[-1].bottom)
             best.append(line)

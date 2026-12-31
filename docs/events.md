@@ -125,6 +125,7 @@ Like `uia`, only when UIA is on. `uia` reports controls that are new or changed,
 | `title` | string | Window title (optional). Left out when `"focus_title": false` is set in `glance-config.json`, and always left out for programs the user has hidden |
 | `screen` | int | Screen the window's center is on |
 | `retitled` | bool | New in v0.5: `true` when the window didn't change and only its title did (e.g. Notepad after saving), once the new title has held for 1 s; left out on a real switch. Not sent for hidden programs or when `focus_title` is off |
+| `moved` | bool | New in v1.0: `true` when the window didn't change and was only dragged to another screen, `screen` being the new one; sent once it has stayed there for 0.5 s. Left out on a real switch. In allow mode there is also a `window` event |
 | `closed` | string | New in v0.5: the previous foreground window was closed (or hidden, e.g. to the tray), like `"notepad.exe — hello.txt - Notepad"`; sent with the next `focus`. Hidden programs: program name only. Left out when nothing closed. A window on another virtual desktop doesn't count |
 
 `focus` for the black window GLANCE itself prints in has `app` set to `glance-console` and no title; nothing in that window is read.
@@ -210,14 +211,15 @@ Sent by `builtin:motion`, with `source: "builtin:motion"`. Estimated from the op
 | `duration_s` | float | `turn`: how long the turn took; `move_stop`: how long the walk was; 0 for `move_start` |
 | `text` | string | E.g. `View turned left about 40°`, `Started moving forward`, `Stopped (moved forward for about 3 s)` |
 
-### `trend`: a number or bar is rising, falling or dropping fast (new in v0.7)
+### `trend`: a number or bar is rising, falling or dropping fast (new in v0.7), or only a color changed (v1.0, experimental)
 
-A number (`source: "core:ocr-trend"`) or a horizontal bar (`source: "core:bars"`) in one place keeps changing in one direction. Each rise or fall is reported once; a fall that turns into a fast drop is reported once more. `"trends": false` at the top level of the config turns it off.
+A number (`source: "core:ocr-trend"`) or a horizontal bar (`source: "core:bars"`) in one place keeps changing in one direction. Each rise or fall is reported once; a fall that turns into a fast drop is reported once more. With `"color_changes": true` (experimental, off by default), a small patch that only changes color is reported too (`source: "core:colors"`, e.g. a status light going from green to red): once, about 1.5 seconds after it settles, without `start`, `end` and `seconds`. `"trends": false` at the top level of the config turns all of this off.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `what` | string | `number` or `bar` |
-| `change` | string | `rise`, `fall` or `drop` (fast: at least 30% less within 3 seconds) |
+| `what` | string | `number`, `bar` or `color` |
+| `change` | string | `rise`, `fall`, `drop` (fast: at least 30% less within 3 seconds) or `color` |
+| `from_color`, `to_color` | string | Color changes only: `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`, `pink`, `black`, `gray` or `white` |
 | `start`, `end` | float | From and to (at the moment of reporting; it may go on changing). For a bar, the percentage filled; if its full length can't be seen, the longest seen counts as full |
 | `seconds` | float | How long it took |
 | `label` | string | Optional: the words on the same line as the number, or a short line right beside it, e.g. `km/h`. It is only nearby, not necessarily the number's name |
@@ -226,7 +228,7 @@ A number (`source: "core:ocr-trend"`) or a horizontal bar (`source: "core:bars"`
 
 ### `state`: the state changed (new in v0.5)
 
-Sent by `builtin:mcp` (`source: "builtin:mcp"`, `priority: "high"`) for MCP pushes. Sent when the foreground app, window title, screen label or walking/stopping changed and held for `settle_s` seconds (default 2); at least `min_gap_s` seconds apart (default 5), with changes in between merged into one.
+Sent by `builtin:mcp` (`source: "builtin:mcp"`, `priority: "high"`) for MCP pushes. Sent when the foreground app, window title, screen label or walking/stopping changed and held for `settle_s` seconds (default 2); at least `min_gap_s` seconds apart (default 5), with changes in between merged into one. When the app changed but something else keeps changing (walking and stopping in a game), the new app is sent after at most twice `settle_s`, and walking follows once it holds.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -235,13 +237,27 @@ Sent by `builtin:mcp` (`source: "builtin:mcp"`, `priority: "high"`) for MCP push
 
 ### `watch`: something being watched ended (new in v0.6.5)
 
-Sent by `builtin:mcp` (`source: "builtin:mcp"`, `priority: "high"`) once when a `watch` ends: the text appeared or disappeared, it gave up, or the window was closed. Not sent when it is cancelled.
+Sent by `builtin:mcp` (`source: "builtin:mcp"`, `priority: "high"`) once when a `watch` ends: the text appeared or disappeared, the number crossed its limit (v1.0), it gave up, or the window was closed. Not sent when it is cancelled.
 
 | Field | Type | Meaning |
 |---|---|---|
 | `watch` | int | Number of the watch |
 | `app` | string | The program that was watched |
 | `text` | string | What happened, e.g. `watch 1 done: "Download complete" appeared in chrome.exe at (820,140), …` |
+
+### `follow`: something happened to the thing being followed (new in v1.0)
+
+Sent by `builtin:mcp` (`source: "builtin:mcp"`, `priority: "high"`) while the `follow` tool keeps its eyes on one thing. Not sent when the AI stops it itself.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `change` | string | `moving`, `turned` (moves in another direction now), `stopped`, `hidden`, `back`. These end it: `left` (out of the view), `lost`, `time`, `person`, `stop` (replaced by another one), `error` |
+| `name` | string | What it is called |
+| `direction` | string (optional) | `moving` / `turned`: where it is going, without the movement of the view, e.g. `right`, `up_left`; `left`: the side it left on |
+| `bbox` | list | Where it is or was last seen, `[x, y, w, h]` in virtual-desktop pixels |
+| `region` | string | The same as one of 9 areas **of the window** |
+| `app` | string | The program it is in |
+| `text` | string | One sentence, e.g. `car started moving right by itself (estimate, …)` |
 
 ### `features`: who is connected and what is on (new in v0.6.5)
 
@@ -252,6 +268,18 @@ Sent by `builtin:mcp`, `priority: "low"`, once at start and whenever it changes.
 | `ai` | list | Names of the connected AI assistants, may be empty |
 | `on` | list | Which of `uia`, `objects` and `motion` are on; empty when the AI may not change them (`"ai_auto": false`) |
 | `text` | string | e.g. `AI connected: Claude Code; on: text, objects` |
+
+### `download`: models are being downloaded (new in v1.0)
+
+Sent by `builtin:objects`, `priority: "low"`: once when a download starts, then for every further 1% (at least 1 second apart), and once with the result. The GUI shows it on Home.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `what` | string | Which feature it is for, for now only `objects` |
+| `state` | string | `downloading` / `done` / `failed` |
+| `done_mb`, `total_mb` | int | How much is there and how much in total (MB, approximate) |
+| `error` | string | Only when `failed`: why |
+| `text` | string | e.g. `Downloading object models: 320 of 911 MB` |
 
 ### `digest`: a summary of minor events (new in v0.4)
 
@@ -273,8 +301,8 @@ With `merge_s` set in the event layer, events of one type from one source within
 
 | Field | Type | Meaning |
 |---|---|---|
-| `state` | string | `start`, `stop`, `plugin_disabled`, or `model_budget_reached` (new in v0.3: a model reached today's call or spending limit; it resumes after local midnight) |
-| `detail` | string | Extra information, e.g. the GLANCE version or which plugin was disabled |
+| `state` | string | `start`, `waiting` (new in v1.0: the chosen monitor is not connected, nothing is watched until `start`), `stop`, `plugin_disabled`, `model_budget_reached` (new in v0.3: a model reached today's call or spending limit; it resumes after local midnight), or `recovered` (new in v1.0: one part of GLANCE failed and was started again; `detail` says which part and why) |
+| `detail` | string | Extra information, e.g. the GLANCE version or which plugin was disabled, or why it is waiting |
 | `screens` | list | Only on `start`: one entry per watched screen, `{"screen", "left", "top", "width", "height", "scale"}`. `scale` is the Windows display scaling in percent, or `null` if unknown |
 | `backend` | string | Only on `start` (new in v0.3): the capture method actually used: `dxgi` or `mss` in deny mode, `wgc` or `printwindow` in allow mode |
 | `max_fps` | float | Only on `start` (new in v0.3): the most frames captured per second (the adaptive ceiling; `1/interval` with `--interval`) |
@@ -302,6 +330,7 @@ One every 10 seconds, plus one when stopping (from v0.6.5, for the last few seco
 | `ocr_reused` | int | New in v0.4: regions exactly the same as one read recently, whose earlier result was reused; absent when the config's `"ocr"` is not `"full"` |
 | `uia_ms` | float | New in v0.4: average milliseconds per UIA read of a window; absent when UIA is off |
 | `uia_limits` | int | New in v0.4: UIA reads that hit a limit (depth 12, 500 controls, 150 ms); absent when UIA is off |
+| `slower` | int | New in v1.0: the PC is busy and GLANCE slowed itself down to one half (`2`) or one quarter (`4`); absent at normal speed |
 | `threads` | object | New in v0.5: CPU share of the whole PC per group of threads (%), busiest first, e.g. `{"session-intra-op": 8.1, "capture": 2.0}`. Threads started by libraries show their thread name (`session-intra-op` = onnxruntime doing OCR) or their dll (such as the graphics driver), `native` if unknown. Windows only, like the next ones |
 | `mem_mb` | int | New in v0.5: memory GLANCE uses (MB) |
 | `gpu` / `gpu_total` | float | New in v0.5: GPU use of GLANCE / of the whole PC (%), the busiest engine as in Task Manager; missing without GPU counters |

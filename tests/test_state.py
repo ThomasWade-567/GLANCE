@@ -160,6 +160,22 @@ def test_closed_window_in_state_line_and_push():
     w.feed({"type": "focus", "app": "explorer.exe", "title": "glance-try", "ts": T0 + 30.5, "closed": "explorer.exe — 另存为"})
     assert w.tick(T0 + 33) == "closed: explorer.exe — 另存为"
 
+
+def test_new_app_is_not_held_back_by_other_changes():
+    """换了程序以后，走走停停一直没稳住：最多等两倍 settle_s 就先说换了程序，走动稳住了再说。"""
+    w = StateWatch(settle_s=2, min_gap_s=5)
+    w.feed({"type": "focus", "app": "game.exe", "title": "G", "ts": T0})
+    told = []
+    for i in range(1, 60):  # 每 1 秒走、停一次，到第 10 秒为止，最后在走
+        t = T0 + i * 0.25
+        if i % 4 == 0 and i <= 40:
+            w.feed({"type": "motion", "kind": "move_start" if i % 8 == 0 else "move_stop", "direction": "forward", "ts": t})
+        text = w.tick(t)
+        if text:
+            told.append((t - T0, text))
+    assert told == [(4.0, "now: game.exe — G"), (12.0, "moving: forward")], told
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

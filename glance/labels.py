@@ -22,11 +22,14 @@ python -m glance label-test 图片.png ...：用配置里的标签给截图打�
 
 import contextlib
 import hashlib
+import http.client
 import json
 import logging
+import ssl
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -45,6 +48,7 @@ MODEL_FILES = {  # 本地文件名 -> 仓库里的路径
     "text_model_quantized.onnx": "onnx/text_model_quantized.onnx",  # 读标签的一半，约 280 MB（只在启动时用一次）
     "tokenizer.json": "tokenizer.json",
 }
+FILE_MB = {"vision_model.onnx": 372, "text_model_quantized.onnx": 283, "tokenizer.json": 34}  # 下载前告诉用户有多大
 # 把相似度换成把握的两个数，来自 google/siglip2-base-patch16-224 的 model.safetensors（ONNX 文件里没有）
 LOGIT_SCALE = float(np.exp(4.7244534))
 LOGIT_BIAS = -16.771725
@@ -102,8 +106,13 @@ def scores(image_emb: np.ndarray, text_embs: np.ndarray) -> np.ndarray:
     return e / e.sum()
 
 
-def download(model_dir: Path, base_url: str = MODEL_URL, log=None, files: dict | None = None) -> None:
-    """缺哪个文件下载哪个（files 不写 = SigLIP 2 的文件）。先写 .part，下载完再改名，断了下次重下。"""
+TRIES = 4  # 下载时断了，接着下，连着这么多次一点都没下到就算了
+
+
+def download(model_dir: Path, base_url: str = MODEL_URL, log=None, files: dict | None = None, progress=None) -> None:
+    """缺哪个文件下载哪个（files 不写 = SigLIP 2 的文件）。先写 .part，下载完再改名；断了从断的地方接着下，下次启动也一样。
+
+    progress(文件, 这个文件一共下好多少字节)：每下一块叫一次；它抛出的异常会停下下载。"""
     model_dir.mkdir(parents=True, exist_ok=True)
     for name, remote in (files or MODEL_FILES).items():
         path = model_dir / name
@@ -112,10 +121,49 @@ def download(model_dir: Path, base_url: str = MODEL_URL, log=None, files: dict |
         if log:
             log(tr("正在下载 {n} 到 {d} ……", "Downloading {n} to {d} ...", n=name, d=model_dir))
         part = path.with_suffix(path.suffix + ".part")
-        with urllib.request.urlopen(base_url + remote, timeout=60) as resp, open(part, "wb") as f:
+        fails = 0
+        while True:
+            before = _size(part)
+            try:
+                _fetch(base_url + remote, part, (lambda n: progress(path, n)) if progress else None)
+                break
+            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, ssl.SSLError) as e:
+                fails = 0 if _size(part) > before else fails + 1
+                code = getattr(e, "code", None)
+                if fails >= TRIES or code and code < 500 and code != 429:  # 429：请求太多，等等再来；别的 4xx 再试也没用
+                    raise
+                wait = e.headers.get("Retry-After", "") if code else ""
+                time.sleep(min(int(wait), 60) if wait.isdigit() else 2 ** fails)
+        part.replace(path)
+
+
+def _size(path: Path) -> int:
+    return path.stat().st_size if path.is_file() else 0
+
+
+def _fetch(url: str, part: Path, progress=None) -> None:
+    """下载到 part，已经有一部分就接着下。没下完整时抛出 ConnectionError（urllib 自己不检查）。"""
+    have = _size(part)
+    try:
+        resp = urllib.request.urlopen(urllib.request.Request(url, headers={"Range": f"bytes={have}-"} if have else {}), timeout=60)
+    except urllib.error.HTTPError as e:
+        if e.code != 416 or not have:
+            raise
+        part.unlink()  # 留下的部分比整个文件还长，或者正好下完没来得及改名：重新下
+        return _fetch(url, part, progress)
+    with resp:
+        more = getattr(resp, "status", None) == 206  # 不是 206：服务器从头给
+        have = have if more else 0
+        length = resp.headers.get("Content-Length")
+        want = have + int(length) if length else None
+        with open(part, "ab" if more else "wb") as f:
             while chunk := resp.read(1 << 20):
                 f.write(chunk)
-        part.replace(path)
+                have += len(chunk)
+                if progress:
+                    progress(have)
+    if want is not None and have != want:
+        raise ConnectionError(tr("下载中断了", "the download was cut off"))
 
 
 def providers(device: str) -> list[str]:
@@ -327,10 +375,17 @@ class LabelsPlugin:
     def _loop(self) -> None:
         if not self.load():
             return
+        fails = 0
         while not self._stop.is_set():
             started = time.monotonic()
-            self.step()
-            self._wake.wait(max(self.every - (time.monotonic() - started), 0))
+            try:
+                self.step()
+                fails = 0
+            except Exception as e:  # 这一次没看成：歇一会儿再看，越错歇得越久
+                fails += 1
+                self.ctx.log.warning(tr("标签插件：出错了，稍后再试：%s", "Labels plugin: error, trying again soon: %s"), e)
+                self._stop.wait(min(2 ** fails, 60))
+            self._wake.wait(max(self.every * self.ctx.slower() - (time.monotonic() - started), 0))
             self._wake.clear()
 
     def step(self) -> None:

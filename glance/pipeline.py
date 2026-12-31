@@ -33,12 +33,14 @@ import numpy as np
 
 from . import figures, selection, tags as tags_mod, trend as trend_mod, typed as typed_mod, uia as uia_mod
 from .backends import Frame
-from . import bars as bars_mod
+from . import bars as bars_mod, colors as colors_mod
 from .change import ChangeTracker
+from .repeats import Painted
 from .scroll import ScrollFilter
 from .confirm import NEED as CONFIRM_NEED, Confirmer
-from .events import ControlsEvent, FocusEvent, FrameChangeEvent, IconEvent, RuleEvent, StatsEvent, TextEvent, TrendEvent, UiaEvent, WindowEvent, region_of
+from .events import ControlsEvent, FocusEvent, FrameChangeEvent, IconEvent, LifecycleEvent, RuleEvent, StatsEvent, TextEvent, TrendEvent, UiaEvent, WindowEvent, region_of
 from .layout import merge_lines
+from .pace import Pace
 from .mask import HIDDEN, Places, mask_lines, mask_nodes
 from .i18n import tr
 
@@ -52,6 +54,7 @@ SLICED = 1  # 离上下边不到这么多像素，算上下被切掉了
 SMALL = 112  # 变化区域不高于这么多像素，算只有一两行字（3 个格子加上下多留的边）
 MIN_REGION = 16  # 宽或高小于这么多像素的区域（比如鼠标光标闪动）不做 OCR
 WINDOW_REFRESH = 0.2  # 窗口列表每隔这么多秒刷新一次
+MOVE_SETTLE = 0.5  # 前台窗口到了另一块屏幕，待住这么多秒才报
 TITLE_SETTLE = 1.0  # 同一个窗口的标题变了，新标题要保持这么多秒才报（有的程序标题一直在变）
 COVER_AFTER = 0.5  # 窗口刚出现、刚还原或刚变大小时有动画，是半透明的：过这么多秒才算挡得住下面屏蔽的窗口
 FOCUS_WAIT = 1.0  # 新的前台窗口最多等这么多秒出现在窗口列表里（之后不再找，也不发 focus）
@@ -61,11 +64,18 @@ RECENT = 512  # 队列满了要丢时，看最近来过的这么多个区域，�
 ROWS_FAILS = 3  # 同一个窗口连着这么多次整行重读都没成（比如弹幕），就先不试了
 ROWS_WAIT = 10.0  # 过这么多秒再试一次
 OCR_CACHE_SIZE = 64  # 记住最近这么多个区域的识别结果：一模一样的区域再出现时不重新识别
+LOOK_ON_S = 8.0  # 画面不动了，进度条和颜色再看这么多秒：闪完停住的灯要等几秒才说
 POLL = 0.1  # 线程等新数据时，最多等这么多秒就看一眼是否该退出
 SETTLE_POLL = 0.02  # 有区域等着停稳时，没有新帧也每隔这么多秒检查一次
 IDLE_FPS = 2.0  # 画面不动时每秒截几帧（和 v0.2 一样）
 MAX_FPS = 60.0  # 画面在动时最多每秒截几帧（--max-fps）
 HOLD = 1.0  # 最后一次变化后，保持最高帧率这么多秒
+RETRIES = 4  # 一个线程 RETRY_WINDOW 秒内出错不超过这么多次，就接着重开它；再多就整个停下，由外面重开 Glance
+RETRY_WINDOW = 300.0
+RETRY_S = 1.0  # 第 n 次出错后等 n × RETRY_S 秒再重开
+STUCK_S = 180.0  # 一个线程这么久没转完一圈，算卡死了（显卡驱动出错时，调用可能永远不返回）
+UNLOCK_S = 20.0  # 解锁后截屏线程这么久还没动静，也算卡死：等锁屏时它可能已经卡在里面了
+ASLEEP_S = 5.0  # 主线程两次检查隔了这么久：电脑刚睡醒，之前的时间都不算
 HALF_LIFE = 0.5  # 之后帧率每过这么多秒减半，直到降回 IDLE_FPS
 
 
@@ -87,11 +97,14 @@ def _ltrb(bbox) -> tuple[int, int, int, int]:
 
 
 def find_screen(screens, x: int, y: int):
-    """真实屏幕坐标 (x,y) 在哪块屏幕上，返回 (编号, 屏幕)。"""
-    for i, s in screens:
-        if s["left"] <= x < s["left"] + s["width"] and s["top"] <= y < s["top"] + s["height"]:
-            return i, s
-    return screens[0]
+    """真实屏幕坐标 (x,y) 在哪块屏幕上，返回 (编号, 屏幕)。哪块都不在（大半拖出了屏幕、两块屏之间的空当）时是离得最近的那块。"""
+    def away(item):
+        s = item[1]
+        dx = max(s["left"] - x, x - s["left"] - s["width"] + 1, 0)
+        dy = max(s["top"] - y, y - s["top"] - s["height"] + 1, 0)
+        return dx * dx + dy * dy
+
+    return min(screens, key=away)
 
 
 class RateControl:
@@ -100,11 +113,21 @@ class RateControl:
     fixed 给出时（--interval）帧率固定，不自适应。
     """
 
-    def __init__(self, idle_fps: float = IDLE_FPS, max_fps: float = MAX_FPS, fixed: float | None = None):
-        self.idle_fps = min(idle_fps, max_fps)
-        self.max_fps = max_fps
+    def __init__(self, idle_fps: float = IDLE_FPS, max_fps: float = MAX_FPS, fixed: float | None = None,
+                 pace: Pace | None = None):
+        self._idle_fps = idle_fps
+        self._max_fps = max_fps
+        self.pace = pace or Pace("full")  # 电脑忙时放慢（见 pace.py）
         self.fixed = fixed
         self._last_change = -1e9
+
+    @property
+    def max_fps(self) -> float:
+        return self._max_fps / self.pace.slower
+
+    @property
+    def idle_fps(self) -> float:
+        return min(self._idle_fps, self.max_fps)
 
     def note_change(self, now: float) -> None:
         """变化检测发现画面变了。"""
@@ -325,7 +348,6 @@ class Region:
     still: bool = False  # 停稳了才来的：像素已经连着几帧没变，读到的字直接算确认过
     again: np.ndarray | None = None  # 没停稳的：过一小会儿同一个地方的样子，用来再读一遍（见 confirm.py）
     whole: bool = False  # 主动读的整个窗口（动态画面，见 tags.py），不是变化检测给的
-    frame_w: int = 0  # 整帧的宽，用来判断区域右边是不是画面边；0 = 不知道，当成是
     since: float | None = None  # 这个地方从什么时候起有还没读的新画面（Unix 秒）；换掉旧画面时沿用旧的，不写 = wall
 
     def __post_init__(self) -> None:
@@ -343,6 +365,13 @@ def wall_time(mono: float) -> float:
     return time.time() - (time.monotonic() - mono)
 
 
+class ScreensChanged(RuntimeError):
+    """显示器接上、拔掉、换了分辨率或位置。坐标全变了，涂黑也会涂错地方，所以马上停下，整个重开。"""
+
+    def __init__(self):
+        super().__init__(tr("显示器或分辨率变了，需要重新开始", "The monitors or the resolution changed, starting over"))
+
+
 @dataclass
 class WinApi:
     """管线用到的 Windows 函数。默认用 glance.windows 里真的；测试里换成假的。"""
@@ -354,13 +383,16 @@ class WinApi:
     overlay_rects: Callable[[], list] = list  # Alt+Tab、任务视图、任务栏缩略图的范围
     client_rect: Callable[[int], Any] | None = None  # 窗口内容区（不含标题栏）的位置；None = 用 window_rect
     window_gone: Callable[[int], bool] | None = None  # 窗口关掉了没有；None = 看它还在不在窗口列表里
+    layout: Callable[[], Any] | None = None  # 每块屏幕的位置和大小；None = 不看它变没变
+    locked: Callable[[], bool] = bool  # 锁屏、权限确认框：这时截不了屏是正常的
 
     @classmethod
     def real(cls) -> "WinApi":
         from . import windows
 
         return cls(windows.list_windows, windows.foreground_hwnd, windows.app_at, windows.window_rect,
-                   windows.overlay_rects, windows.client_rect, windows.window_gone)
+                   windows.overlay_rects, windows.client_rect, windows.window_gone,
+                   windows.screen_layout, windows.desktop_locked)
 
 
 class Pipeline:
@@ -385,6 +417,7 @@ class Pipeline:
                  依次尝试；没有就照常把浮层的范围涂黑
     tagger:      内容标签（tags.Tagger）；None = 不标
     trends:      True = 看数字和进度条在升还是在降（trend.py、bars.py），发 trend 事件
+    color_changes: True = 也看哪里只变了颜色（colors.py，要开着 trends）。默认关：真实录像里一半以上报错了
     """
 
     def __init__(self, sel: selection.Selection, sources: list, monitor: dict, screens: list,
@@ -392,7 +425,7 @@ class Pipeline:
                  focus_title: bool = True, ocr_workers: int = 1, win: WinApi | None = None,
                  tracker: ChangeTracker | None = None, icons=None, frame_changes: bool = False, rules=None,
                  full_ocr: bool = True, uia=None, ocr_confirm: int = CONFIRM_NEED, overlay_grabbers: list | None = None,
-                 tagger: tags_mod.Tagger | None = None, trends: bool = False):
+                 tagger: tags_mod.Tagger | None = None, trends: bool = False, color_changes: bool = False):
         if not sources:
             raise RuntimeError(tr("没有可用的截屏方式", "No capture method available"))
         self.sel = sel
@@ -408,8 +441,10 @@ class Pipeline:
         self.screens = screens
         self.emit = emit
         self.rate = rate or RateControl()
+        self.pace = self.rate.pace
         self.focus_title = focus_title
         self.win = win or WinApi.real()
+        self._layout = self.win.layout() if self.win.layout else None  # 每块屏幕的位置和大小；加载模型之前就记下，和 monitor 是同一时刻的
         self.tracker = tracker or ChangeTracker()
         self.slot = LatestSlot()
         self.regions = OcrQueue(OCR_QUEUE_SIZE, self._in_front)
@@ -435,7 +470,9 @@ class Pipeline:
         self.trends = trend_mod.Trends() if trends and full_ocr else None
         self._trend_ocr = None
         self.bars = bars_mod.Bars() if trends else None
+        self.colors = colors_mod.Colors() if trends and color_changes else None
         self._updates_next = 0.0  # 到这个时刻才再重读下一批停住的数字和字
+        self.painted = Painted()  # 像素没变、字却读得不一样：不是字变了
         self.masked = Places()  # 遮过验证码的地方
         self.confirmer = Confirmer(ocr_confirm)  # 两次确认：只闪过一轮的字不报
         self._reused_mark = 0
@@ -467,6 +504,9 @@ class Pipeline:
         self._started = threading.Event()  # 截屏方式已经启动（或者全都失败了）
         self._go = threading.Event()  # 主线程说可以开始截了
         self._error: BaseException | None = None
+        self._beats: dict[str, float] = {}  # 线程名 -> 上次转完一圈的时刻，发现卡死用
+        self._checked = time.monotonic()
+        self.recovered = 0  # 出错后自己重开了多少次线程
         self._threads = [threading.Thread(target=self._guard, args=(self._capture_loop,), name="capture", daemon=True),
                          threading.Thread(target=self._guard, args=(self._analyze_loop,), name="analyze", daemon=True)]
         self._threads += [threading.Thread(target=self._guard, args=(self._ocr_loop, ocr), name=f"ocr-{i}", daemon=True)
@@ -511,18 +551,51 @@ class Pipeline:
                 t.join(ocr_timeout if t.name.startswith("ocr-") else timeout)
 
     def check(self) -> None:
-        """哪个线程出错退出了，就在主线程里把错误抛出来。"""
+        """主线程每隔一会儿调用：哪个线程救不回来了、或者卡死了，就在这里把错误抛出来。"""
         if self._error is not None:
             raise self._error
+        now = time.monotonic()
+        asleep, self._checked = now - self._checked > ASLEEP_S, now
+        for name, at in list(self._beats.items()):
+            if asleep:
+                self._beats[name] = now
+            elif name == "capture" and now - at > ASLEEP_S and self.win.locked():
+                self._beats[name] = now - max(STUCK_S - UNLOCK_S, 0)
+            elif now - at > STUCK_S:
+                raise RuntimeError(tr("{name} 线程 {s:.0f} 秒没有动静，卡住了", "Thread {name} has been stuck for {s:.0f} s", name=name, s=now - at))
+
+    def _beat(self) -> None:
+        self._beats[threading.current_thread().name] = time.monotonic()
 
     def _guard(self, loop, *args) -> None:
+        """跑一个线程的循环。出错了只重开这一个，别的线程照常；一直出错才整个停下，由主线程报告。"""
         try:
-            loop(*args)
-        except BaseException as e:  # 一个线程挂了，整个管线都停，由主线程报告
+            self._keep(loop, *args)
+        except BaseException as e:
             if self._error is None:
                 self._error = e
             self._stop.set()
             self._started.set()
+        finally:
+            self._beats.pop(threading.current_thread().name, None)
+
+    def _keep(self, loop, *args) -> None:
+        name, fails = threading.current_thread().name, []
+        while True:
+            try:
+                return loop(*args)
+            except Exception as e:
+                now = time.monotonic()
+                fails = [t for t in fails if now - t < RETRY_WINDOW] + [now]
+                if not self._go.is_set() or self._stop.is_set() or isinstance(e, ScreensChanged) or len(fails) > RETRIES:
+                    raise
+                error = e
+            self.recovered += 1
+            what = f"{name}: {type(error).__name__}: {error}"
+            print(tr("{w}。只重开这一部分，其他照常", "{w}. Restarting only this part, everything else continues", w=what), flush=True)
+            self.emit(LifecycleEvent(state="recovered", detail=what))
+            self._beats.pop(name, None)
+            self._stop.wait(RETRY_S * len(fails))
 
     # ---- 统计 ----
 
@@ -562,13 +635,15 @@ class Pipeline:
             replaced_regions=replaced - replaced0 if self.full_ocr else None,
             uia_ms=avg_ms(uia_t, uia_t0) if self.uia_on else None,
             uia_limits=uia_lim - uia_lim0 if self.uia_on else None,
+            slower=self.pace.slower if self.pace.level else None,
         )
 
     # ---- 截屏线程 ----
 
     def _start_source(self):
-        """依次尝试 sources，用第一个能启动的。"""
-        for src in self.sources:
+        """依次尝试 sources，用第一个能启动的。截到一半出错重来时只用原来那个：
+        悄悄换成慢的，就会一直慢下去；它真的起不来，就整个重开，那时再从头挑。"""
+        for src in [self.source] if self._go.is_set() else self.sources:
             try:
                 src.start()
             except Exception as e:
@@ -594,14 +669,18 @@ class Pipeline:
             last_win = None  # 上一个前台窗口（报 focus 时的样子），用来发现它被关掉了
             closed: str | None = None  # 关掉了的前台窗口，还没随 focus 报出去
             focus_wait: tuple[int, float] | None = None  # (新的前台窗口, 第一次看到它的时刻)：它还不在窗口列表里
+            on_screen, new_screen = 0, None  # 前台窗口上次报的是哪块屏幕；(拖到的新屏幕, 第一次看到它在那里的时刻)
             where_is: dict[int, int] = {}  # 白名单窗口编号 -> 它在第几块屏幕上
             frame_no = 0
             while not self._stop.is_set():
                 start = time.monotonic()
+                self._beat()
 
                 fg = self._fg = win.foreground_hwnd()
                 fresh = fg != last_focus or start - listed_at >= WINDOW_REFRESH
                 if fresh:
+                    if self._layout is not None and win.layout() != self._layout:
+                        raise ScreensChanged()
                     windows = win.list_windows()
                     listed_at = start
                     if allow:
@@ -628,6 +707,7 @@ class Pipeline:
                         n, _ = find_screen(screens, (l + r) // 2, (t + b) // 2)
                         title = w.title if self.focus_title and sel.keeps(w.app) else None
                         last_title, new_title, last_win = title, None, w
+                        on_screen, new_screen = n, None
                         self.emit(FocusEvent(frame=frame_no + 1, app=w.app, title=title, screen=n, closed=closed))
                         closed = None
                 elif fresh and self.focus_title:
@@ -642,6 +722,20 @@ class Pipeline:
                         l, t, r, b = w.rect
                         n, _ = find_screen(screens, (l + r) // 2, (t + b) // 2)
                         self.emit(FocusEvent(frame=frame_no + 1, app=w.app, title=w.title, screen=n, retitled=True))
+
+                # 没换窗口，但它被拖到了另一块屏幕：也报一下，不然认东西、画面标签这些还在看原来那块。拖动途中不报
+                if fresh and fg == last_focus and on_screen and len(screens) > 1:
+                    w = next((w for w in windows if w.hwnd == fg), None)
+                    n = on_screen if w is None or w.minimized else find_screen(
+                        screens, (w.rect[0] + w.rect[2]) // 2, (w.rect[1] + w.rect[3]) // 2)[0]
+                    if n == on_screen:
+                        new_screen = None
+                    elif new_screen is None or new_screen[0] != n:
+                        new_screen = (n, start)
+                    elif start - new_screen[1] >= MOVE_SETTLE:
+                        on_screen, new_screen = n, None
+                        title = w.title if self.focus_title and sel.keeps(w.app) else None
+                        self.emit(FocusEvent(frame=frame_no + 1, app=w.app, title=title, screen=n, moved=True))
 
                 if allow:
                     # 勾选的窗口出现在、或者被拖到另一块屏幕上时，报告一下
@@ -682,9 +776,13 @@ class Pipeline:
                 self.slot.put(captured)
                 self._sleep_until(start + wait)
         finally:
-            src.stop()
+            try:
+                src.stop()
+            except Exception:  # 已经坏了的截屏方式，关也关不好：别盖住原来的错误
+                pass
             if self._grabber is not None:
                 self._grabber.stop()
+                self._grabber = None
 
     def _black_out(self, pixels: np.ndarray, windows: list, fg: int) -> list:
         """黑名单：把屏蔽的窗口涂黑。屏蔽软件的透明浮层盖住了前台窗口时，贴上前台窗口自己的画面。
@@ -775,7 +873,9 @@ class Pipeline:
     def _analyze_loop(self) -> None:
         last: Captured | None = None  # 最近一帧：没有新帧时，停稳的区域从这里裁
         waiting: list[tuple[float, Region]] = []  # 没停稳的区域：等到这个时刻，再裁一次同一个地方，一起去识别
+        self.tracker.reset()  # 出错重来时，上次的可能只更新了一半
         while not self._stop.is_set():
+            self._beat()
             item: Captured | None = self.slot.take(SETTLE_POLL if self.tracker.pending or waiting else POLL)
             t0 = time.monotonic()
             now_px = (item or last).pixels if item or last else None
@@ -795,12 +895,12 @@ class Pipeline:
             else:
                 continue
             read = self._read_moving(last, t0) if self.tagger and self.full_ocr else []
-            for left, top, right, bottom in boxes:
+            for left, top, right, bottom, still in self._by_screen(boxes):
                 if right - left < MIN_REGION or bottom - top < MIN_REGION:
                     continue
                 crop = last.pixels[top:bottom, left:right].copy()
                 region = Region(last.frame, crop, left, top, last.windows, last.keeps, last.wall,
-                                still=(left, top, right, bottom) not in self.tracker.moving, frame_w=last.pixels.shape[1])
+                                still=still)
                 if self.uia_on:
                     ox, oy = self.monitor["left"], self.monitor["top"]
                     with self._uia_lock:
@@ -816,6 +916,32 @@ class Pipeline:
                     self._emit_frame_change(last, left, top, right, bottom)
                 if self.icon_regions is not None:  # 图标和 OCR 用同一批区域（各自只读，不改像素）
                     self.icon_regions.put(region)
+
+    def _by_screen(self, boxes: list) -> list[tuple[int, int, int, int, bool]]:
+        """跨了两块屏幕的变化区域，按屏幕切开：(左, 上, 右, 下, 停稳了没有)。
+
+        不切开的话，两块屏的字会拼成一行；两块屏加起来又太宽，认字前要缩小，小字就认不出来了。"""
+        ox, oy, pad = self.monitor["left"], self.monitor["top"], self.tracker.pad
+        out = []
+        for box in boxes:
+            still = box not in self.tracker.moving
+            l, t, r, b = box
+            for _, s in self.screens:
+                x, y = s["left"] - ox, s["top"] - oy
+                part = max(l, x), max(t, y), min(r, x + s["width"]), min(b, y + s["height"])
+                # 每块区域四周多留了 pad：只有这一圈伸进旁边那块屏时，那边其实没变
+                if (part[2] - part[0] > (pad if part[2] - part[0] < r - l else 0)
+                        and part[3] - part[1] > (pad if part[3] - part[1] < b - t else 0)):
+                    out.append((*part, still))
+        return out
+
+    def _open_sides(self, reg: Region) -> tuple[bool, bool, bool, bool]:
+        """区域的 (左, 上, 右, 下) 边外面还有没有同一块屏幕的画面：有，碰到这条边的字就可能被切断了。"""
+        l, t, r, b = reg.box
+        ox, oy = self.monitor["left"], self.monitor["top"]
+        _, s = find_screen(self.screens, (l + r) // 2 + ox, (t + b) // 2 + oy)
+        x, y = s["left"] - ox, s["top"] - oy
+        return l > x, t > y, r < x + s["width"], b < y + s["height"]
 
     def _read_moving(self, item: Captured, now: float) -> list:
         """画面在动、又选了「动态」标签的窗口：每隔 READ_S 秒主动读一次。返回这些窗口在截图里的范围。"""
@@ -935,9 +1061,13 @@ class Pipeline:
 
     def _ocr_loop(self, ocr) -> None:
         confirmer = self.confirmer
+        self._window_busy = False
         while not self._stop.is_set():
+            self._beat()
+            began = time.monotonic()
             # 有等着确认的行时轮询快一点：静止的字靠下一轮对比像素来确认
             reg: Region | None = self.regions.get(min(POLL, confirmer.gap) if confirmer.pending else POLL)
+            waited = time.monotonic() - began
             ready = [] if reg is None else self._read_region(ocr, reg)
             if reg is not None and reg.again is not None and confirmer.pending:  # 读到了字才值得再读一遍
                 ready += self._read_region(ocr, dataclasses.replace(reg, pixels=reg.again))
@@ -950,6 +1080,7 @@ class Pipeline:
                         self.masked.note(event.text, _ltrb(event.bbox))
                         self.updates.remember(event.text, _ltrb(event.bbox))
                         self.typed.remember(event.text, _ltrb(event.bbox))
+                    self.painted.forget(self._in_frame(event.bbox))
                     self._emit_text(event)
             ready += confirmer.check(None if latest is None else latest.pixels, time.monotonic())
             if self._stop.is_set():  # 已经在停止了：不再发事件
@@ -957,6 +1088,8 @@ class Pipeline:
             now = time.monotonic()
             for event in self.scrolled.fresh(ready, now):
                 if self.typed.repeats(event.text, _ltrb(event.bbox), event.cut):
+                    continue
+                if self.painted.misread(event.text, event.confidence, event.paint, now):
                     continue
                 if _has_words(event.text):
                     self.masked.note(event.text, _ltrb(event.bbox))
@@ -967,6 +1100,8 @@ class Pipeline:
                     self.figures.add(event, now)
             for event in self.figures.due(now):
                 self._emit_text(event)
+            if reg is not None and self.pace.level:  # 电脑忙：歇一会儿再读下一块。等着的地方有了新画面会换成新的，不会越积越多
+                self._stop.wait(self.pace.rest(now - began - waited))
 
     def _emit_text(self, event: TextEvent) -> None:
         event.delay = round(max(event.delay + time.time() - event.ts, 0.0), 2)
@@ -984,6 +1119,7 @@ class Pipeline:
         for event in events:
             # 两次确认用：这行字在截图里的位置（不加屏幕偏移）和当时的像素
             l, t, r, b = self._in_frame(event.bbox)
+            event.paint = Painted.cut(reg.pixels, reg.left, reg.top, (l, t, r, b))
             l, t, r, b = max(l - reg.left, 0), max(t - reg.top, 0), min(r - reg.left, rw), min(b - reg.top, rh)
             found.append((event.text, (reg.left + l, reg.top + t, reg.left + r, reg.top + b),
                           reg.pixels[t:b, l:r].copy(), event))
@@ -1001,16 +1137,17 @@ class Pipeline:
         x, y, pad = self.monitor["left"], self.monitor["top"], self.tracker.pad
         area = (l + x + pad, t + y + pad, r + x - pad, b + y - pad)
         small = b - t <= SMALL
+        more_l, more_t, more_r, more_b = self._open_sides(reg)
         partial = not any(_has_words(e.text) for e in events)  # 什么都没读到，或者只读到半行
         # 上下挨着的那行只带进来半截，会读成乱码。变了的那行总是完整的，所以全都碰到边时（字大）不算
         sliced = [e for e in events if small and not reg.whole and
-                  (t > 0 and e.bbox[1] - y <= t + SLICED or b < self.monitor["height"] and e.bbox[1] + e.bbox[3] - y >= b - SLICED)]
+                  (more_t and e.bbox[1] - y <= t + SLICED or more_b and e.bbox[1] + e.bbox[3] - y >= b - SLICED)]
         if sliced and len(sliced) < len(events):
             events, partial = [e for e in events if not any(e is s for s in sliced)], True
         for e in events:
             words, box = _has_words(e.text), _ltrb(e.bbox)
             if not reg.whole:
-                e.cut = l > 0 and box[0] - x <= l + CUT, r < reg.frame_w and box[2] - x >= r - CUT  # 画面边上的不算切断
+                e.cut = more_l and box[0] - x <= l + CUT, more_r and box[2] - x >= r - CUT  # 屏幕边上的不算切断
                 cut = any(e.cut)
                 partial = partial or cut
                 if words and self.masked.risky(e.text, box, False, small):
@@ -1035,19 +1172,24 @@ class Pipeline:
         l, t, r, b = reg.box
         x, y, pad = self.monitor["left"], self.monitor["top"], self.tracker.pad
         small = b - t <= SMALL and not reg.whole
+        more_l, _, more_r, _ = self._open_sides(reg)
 
         def cut(box):
-            return not reg.whole and (l > 0 and box[0] - x <= l + CUT or r < reg.frame_w and box[2] - x >= r - CUT)
+            return not reg.whole and (more_l and box[0] - x <= l + CUT or more_r and box[2] - x >= r - CUT)
 
         # 带说明的整行字不经过这里就已经遮好了；半行字、遮过字的地方照 mask.Places 的规则不看
         self.trends.see(events, reg.wall, (l + x + pad, t + y + pad, r + x - pad, b + y - pad) if small else None, cut,
                         lambda text, box: self.masked.risky(text, box, False, small))
+        if self.colors is not None:
+            self.colors.read(reg.box, [(self._in_frame(e.bbox), e.text) for e in events
+                                       if not e.secret and not cut(_ltrb(e.bbox)) and not self.masked.risky(e.text, _ltrb(e.bbox), False, small)])
 
     def _read_trends(self, item: Captured) -> None:
         """在变的数字：从最新一帧裁出那一小块再认一次，连着升、降的就发 trend 事件。"""
         ox, oy = self.monitor["left"], self.monitor["top"]
         fh, fw = item.pixels.shape[:2]
         t0, wall = time.monotonic(), time.time()  # 没有新的一帧 = 画面现在还是这样，所以用现在的时间
+        self.trends.watch(lambda box: item.pixels[max(box[1] - oy, 0):max(box[3] - oy, 0), max(box[0] - ox, 0):max(box[2] - ox, 0)], wall)
         places = self.trends.due(t0, wall)
         for place, (l, t, r, b) in places:
             if self._trend_ocr is None:
@@ -1061,27 +1203,37 @@ class Pipeline:
             self.trends.took(done, done - t0)
         for f in self.trends.found(time.time()):
             e = f.event
-            self._emit_trend("number", f.move, f.label, e.bbox, e.app, item.frame, f.ts)
+            self._emit_trend("number", e.bbox, e.app, item.frame, f.ts, label=f.label or None, **self._moved(f.move))
 
-    def _emit_trend(self, what: str, move, label: str, bbox: list, app: str, frame: int, ts: float) -> None:
+    @staticmethod
+    def _moved(move) -> dict:
+        return {"change": move.change, "start": move.start, "end": move.end, "seconds": round(move.seconds, 1)}
+
+    def _emit_trend(self, what: str, bbox: list, app: str, frame: int, ts: float, **values) -> None:
         if self._stop.is_set():
             return
         cx, cy = bbox[0] + bbox[2] // 2, bbox[1] + bbox[3] // 2
         n, scr = find_screen(self.screens, cx, cy)
-        self.emit(TrendEvent(frame=frame, ts=ts, what=what, change=move.change, start=move.start, end=move.end, seconds=round(move.seconds, 1),
-                             label=label or None, bbox=list(bbox), screen=n, app=app,
+        self.emit(TrendEvent(frame=frame, ts=ts, what=what, bbox=list(bbox), screen=n, app=app,
                              region=region_of(cx - scr["left"], cy - scr["top"], scr["width"], scr["height"]),
-                             source="core:ocr-trend" if what == "number" else "core:bars"))
+                             source={"number": "core:ocr-trend", "bar": "core:bars", "color": "core:colors"}[what], **values))
+
+    def _emit_seen(self, what: str, box: tuple, item: Captured, **values) -> None:
+        """只看像素看出来的。box：截图里的位置。"""
+        l, t, r, b = box
+        x, y = l + self.monitor["left"], t + self.monitor["top"]
+        app = self.win.app_at(item.windows, x + (r - l) // 2, y + (b - t) // 2, item.keeps)
+        self._emit_trend(what, [x, y, r - l, b - t], app, item.frame, item.wall, **values)
 
     def _trend_loop(self) -> None:
         try:
-            self._trend_run()
+            self._keep(self._trend_run)
         except Exception as e:  # 不影响截屏和读字：只是这次不再看
             print(tr("看数字和进度条的升降时出错，这次不再看（其他照常）：{e}",
                      "Watching numbers and bars failed and is off for this run (everything else continues): {e}", e=e), flush=True)
 
     def _trend_run(self) -> None:
-        """盯着在变的数字，和每 bars.EVERY_S 秒看一次进度条（只看像素，不认字）。"""
+        """盯着在变的数字，和每 bars.EVERY_S 秒看一次进度条和颜色（只看像素，不认字）。"""
         last, bars_at = None, -1e9
         while not self._stop.wait(POLL):
             item = self._latest
@@ -1090,14 +1242,13 @@ class Pipeline:
             if self.trends is not None:
                 self._read_trends(item)
             now = time.monotonic()
-            if now - bars_at < bars_mod.EVERY_S or item is last and now - item.ts > trend_mod.STILL_S:
+            if now - bars_at < bars_mod.EVERY_S or item is last and now - item.ts > LOOK_ON_S:
                 continue
             last, bars_at = item, now
             for bar, move in self.bars.look(item.pixels, time.time()):  # 没有新的一帧 = 画面现在还是这样
-                l, t, r, b = bar.box
-                x, y = l + self.monitor["left"], t + self.monitor["top"]
-                app = self.win.app_at(item.windows, x + (r - l) // 2, y + (b - t) // 2, item.keeps)
-                self._emit_trend("bar", move, "", [x, y, r - l, b - t], app, item.frame, item.wall)
+                self._emit_seen("bar", bar.box, item, **self._moved(move))
+            for c in self.colors.look(item.pixels, time.time()) if self.colors is not None else ():
+                self._emit_seen("color", c.box, item, label=self.colors.label(c.box) or None, change="color", from_color=c.start, to_color=c.end)
 
     def _read_updates(self, ocr, item: Captured) -> list:
         """停住了的数字，和刚打完的字：从最新一帧裁出那一整行（连同上面几行，验证码的说明常在那里）再读，返回要报的 text 事件。"""
@@ -1141,7 +1292,7 @@ class Pipeline:
             if not sources and words and typed and self.typed.mends(e.text, box):
                 sources = [self.typed]
             return (bool(sources) and not (words and self.masked.risky(e.text, box, False, True))
-                    and any([s.changed(e.text, box, words or e.secret, now) for s in sources]))
+                    and any([s.changed(e.text, box, words or e.secret, now, **({"grab": grab} if s is self.typed else {})) for s in sources]))
 
         return [e for e in events if report(e)]
 
@@ -1324,7 +1475,7 @@ class Pipeline:
         只读当前选择允许观察的软件；被上面的窗口挡住的部分不读（见 uia.judge）。
         """
         try:
-            self._uia_run()
+            self._keep(self._uia_run)
         except Exception as e:  # UIA 出错不影响截屏和 OCR：只是这次不再读
             self.uia_error = e
             self._uia_cover = None

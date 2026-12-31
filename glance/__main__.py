@@ -13,19 +13,22 @@ import argparse
 import dataclasses
 import json
 import sys
+import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, backends, builtin_plugins, features, i18n, icons, logstore, mask, ocr, perf, plugins, rules, selection, tags, uia
+from . import __version__, backends, builtin_plugins, features, i18n, icons, logstore, mask, ocr, pace, perf, plugins, rules, selection, tags, uia
 from .events import Emitter, LifecycleEvent
 from .eventlayer import EventLayer
 from .i18n import tr
 from .backends.mss_backend import monitors
-from .pipeline import MAX_FPS, Pipeline, RateControl
+from .pipeline import MAX_FPS, Pipeline, RateControl, ScreensChanged
 from .windows import OWN_CONSOLE, own_console, screen_scale
 
 POWERS = ("daily", "full")
+AGAIN = 75  # 退出码：运行中出了救不回来的错，重开一次多半就好（start.bat 看到它会重开；图形界面不管什么码都会重开）
 STATS_EVERY = 10.0  # 每隔这么多秒发一个 stats 事件
 
 
@@ -140,6 +143,10 @@ def main() -> None:
         from .objects import object_test
 
         return object_test(sys.argv[2:])
+    if sys.argv[1:2] == ["download-size"]:  # 图形界面用：开一个功能要先下载多少
+        from .objects import download_size
+
+        return download_size(sys.argv[2:])
     if sys.argv[1:2] == ["motion-test"]:  # 用录好的视频试 builtin:motion
         from .motion import motion_test
 
@@ -211,6 +218,7 @@ def main() -> None:
     focus_title = config.get("focus_title", True)
     workers = ocr_workers(config)
     level = power(config, args.power)
+    speed = pace.Pace.from_config(config)
     args.max_fps = max_fps(config, args.max_fps)
     print(tr("满载档：认东西更勤，更占显卡", "Full power: looks for objects more often, more GPU load") if level == "full"
           else tr("日常档：少占电脑（满载档用 start-full.bat 或 --power full）", "Everyday mode: light on the PC (full power: start-full.bat or --power full)"))
@@ -254,15 +262,19 @@ def main() -> None:
     dispatcher.load(dirs, entries, builtins)
     log_paths = "、".join(str(r.module.path) for r in dispatcher.runners if isinstance(r.module, builtin_plugins.LogFile))
 
-    if args.monitor > len(monitors(0)[1]):  # 保存时选的显示器现在没接
-        print(tr("没有第 {n} 块显示器，改看全部显示器", "There is no monitor {n}, watching all monitors instead", n=args.monitor))
-        args.monitor = 0
+    emit = Emitter(gui.child_sink(dispatcher.publish) if args.gui_child else dispatcher.publish, layer)
+    dispatcher.emit = emit
+    try:
+        wait_for_monitor(args.monitor, emit, gone if args.gui_child else threading.Event())
+    except KeyboardInterrupt:
+        print(tr("正在停止……", "Stopping..."), flush=True)
+        emit(LifecycleEvent(state="stop"))
+        _ignore_ctrl_c(dispatcher.shutdown)
+        return
     monitor, screen_list = monitors(args.monitor)
     sources, notes = backends.make_sources(sel.mode == selection.ALLOW, args.backend, args.monitor)
     for note in notes:
         print(note)
-    emit = Emitter(gui.child_sink(dispatcher.publish) if args.gui_child else dispatcher.publish, layer)
-    dispatcher.emit = emit
     matcher = load_icons(config, selection.CONFIG_PATH.resolve().parent, screen_list)
     engine = load_rules(config, selection.CONFIG_PATH.resolve().parent)
     rule_ocr = engine is not None and engine.has_ocr
@@ -286,13 +298,15 @@ def main() -> None:
         if reader and uia_set.enabled:
             print(tr("UIA 读取已开启：只读前台窗口里看得见的控件，密码框不读", "UIA reading is on: only visible controls in the foreground window, never password boxes")
                   + (tr("；读得到字的窗口不再 OCR", "; windows UIA can read skip OCR") if uia_set.replace_ocr else ""))
-    rate = RateControl(max_fps=args.max_fps, fixed=args.interval)
+    rate = RateControl(max_fps=args.max_fps, fixed=args.interval, pace=speed)
     pipe = Pipeline(sel, sources, monitor, screen_list, lambda: ocr.OCR.from_settings(ocr_set), emit, rate=rate,
                     focus_title=focus_title, ocr_workers=workers, icons=matcher,
                     frame_changes=dispatcher.wants_type("frame_change"), rules=engine, full_ocr=ocr_set.mode == "full",
                     uia=reader, ocr_confirm=ocr_set.confirm, tagger=tagger, trends=config.get("trends", True) is not False,
+                    color_changes=config.get("color_changes") is True,
                     overlay_grabbers=backends.make_sources(True)[0] if sel.mode == selection.DENY and sel.apps else None)
     pipe.uia_on = reader is not None and uia_set.enabled
+    dispatcher.slower = lambda: speed.slower
     dispatcher.grabber = pipe.grab
     dispatcher.window_lister = pipe.windows
 
@@ -305,8 +319,14 @@ def main() -> None:
             shared.pop(name, None)  # look_at 不能再借它用
         return ok
 
+    def objects_download() -> int:
+        from .objects import ObjectsPlugin
+
+        options = next((e.options for e in entries if e.name == "builtin:objects"), {})
+        return sum(ObjectsPlugin(options, start_thread=False, full=level == "full").missing().values())
+
     if auto:
-        auto.turn = turn
+        auto.turn, auto.download_mb = turn, objects_download
     screens = [
         {"screen": i, "left": s["left"], "top": s["top"], "width": s["width"],
          "height": s["height"], "scale": screen_scale(s)}
@@ -328,25 +348,35 @@ def main() -> None:
                             backend=pipe.backend_name, max_fps=round(1 / args.interval, 2) if args.interval else args.max_fps))
 
     pipe.start(ready)
-    meter = perf.Meter()
+    meter, others = perf.Meter(), perf.Others() if speed.auto else None
     perf_path = Path(args.log_dir) / f"{perf.PREFIX}{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     perf_path.parent.mkdir(parents=True, exist_ok=True)
     logstore.clean_in_background(Path(args.log_dir), log_set, lambda: [perf_path] + [
         r.module.path for r in dispatcher.runners if isinstance(r.module, builtin_plugins.LogFile)])
+    failed = None
     try:
         next_stats = time.monotonic() + STATS_EVERY
+        next_pace = time.monotonic() + pace.SAMPLE_S
         while True:
             time.sleep(0.2)
             if args.gui_child and gone.is_set():  # 界面要它停：和按 Ctrl+C 一样收尾
                 raise KeyboardInterrupt
             pipe.check()  # 哪个线程出错了，在这里报出来
             emit.tick()  # 事件层：发出防抖稳定了的、合并好的事件和 digest
+            if others is not None and time.monotonic() >= next_pace:
+                next_pace = time.monotonic() + pace.SAMPLE_S
+                if speed.feed(others.sample()):
+                    print(tr("电脑忙，现在的速度是平时的 1/{n}", "The PC is busy, now running at 1/{n} of the normal speed", n=speed.slower) if speed.level
+                          else tr("电脑不忙了，恢复正常速度", "The PC is no longer busy, back to normal speed"), flush=True)
             if time.monotonic() >= next_stats:
-                next_stats += STATS_EVERY
+                next_stats = time.monotonic() + STATS_EVERY  # 不补：电脑睡了一夜，醒来只记一次
                 stats = dataclasses.replace(pipe.stats(), **meter.sample())
                 emit(stats)
-                with open(perf_path, "a", encoding="utf-8") as f:  # 只有占用数字，没有屏幕内容
-                    f.write(json.dumps(stats.to_dict(), ensure_ascii=False) + "\n")
+                try:
+                    with open(perf_path, "a", encoding="utf-8") as f:  # 只有占用数字，没有屏幕内容
+                        f.write(json.dumps(stats.to_dict(), ensure_ascii=False) + "\n")
+                except OSError:  # 硬盘满了之类：少一条性能记录，不能停下
+                    pass
                 if args.show_stats:
                     line = tr("[状态] CPU {cpu:.1f}%  帧率 {fps:.1f}  截屏 {cap:.1f}ms  变化检测 {det:.1f}ms  OCR {ocr:.0f}ms  排队 {q}",
                               "[status] CPU {cpu:.1f}%  fps {fps:.1f}  capture {cap:.1f}ms  detect {det:.1f}ms  OCR {ocr:.0f}ms  queue {q}",
@@ -369,9 +399,28 @@ def main() -> None:
         emit.flush()
         emit(pipe.stats())  # 最后不满 10 秒的那一段
         emit(LifecycleEvent(state="stop"))
+    except Exception as e:
+        failed = str(e) if isinstance(e, ScreensChanged) else traceback.format_exc()
     finally:
         _ignore_ctrl_c(pipe.stop)
         _ignore_ctrl_c(dispatcher.shutdown)
+    if failed:  # 最后才打印：图形界面拿最后几行给人看
+        print(failed, flush=True)
+        sys.exit(AGAIN)
+
+
+def wait_for_monitor(n: int, emit, gone: threading.Event, every: float = 1.0) -> None:
+    """选好的那块显示器没接上时在这里等，接回来才返回：不去看人没选的屏幕。gone 设上了（界面要它停）就抛 KeyboardInterrupt。"""
+    if n <= len(monitors(0)[1]):
+        return
+    why = tr("选好的显示器 {n} 没有接上，Glance 先不看任何屏幕，接回来会自动继续。想看别的屏幕，请重新选择。",
+             "The chosen monitor {n} is not connected. GLANCE watches nothing for now and goes on when it is back. To watch another screen, choose again.", n=n)
+    print(why, flush=True)
+    emit(LifecycleEvent(state="waiting", detail=why))
+    while n > len(monitors(0)[1]):
+        if gone.wait(every):
+            raise KeyboardInterrupt
+    print(tr("显示器 {n} 接回来了，继续", "Monitor {n} is back, going on", n=n), flush=True)
 
 
 def _ignore_ctrl_c(fn) -> None:

@@ -14,8 +14,11 @@ import numpy as np
 
 from . import gpu
 
-# 宽度 -> 一次认几行。越宽一次越少：每一档都占显存，占多少看「宽度 × 行数」。更宽的还用尺寸不定的那个模型
+# 宽度 -> 一次认几行。越宽一次越少：每一档都占显存，占多少看「宽度 × 行数」
 SIZES = {320: 6, 640: 6, 1120: 3, 2240: 2}
+# 比最宽一档还宽的行切成几段认，相邻两段重叠这么宽（要是 STEP 的倍数）。不能用尺寸不定的模型：它会多占约 1 GB 显存，用完也不还
+OVERLAP = 320
+STEP = 8  # 模型每 8 个像素给出一个位置
 # 接在模型文件后面的一小段（protobuf 直接拼接就是合并）：对 fetch_name_0 的最后一维做 ArgMax 和 ReduceMax
 PICK = (b':\xaf\x01\n@\n\x0cfetch_name_0\x12\nglance_idx"\x06ArgMax*\x0b\n\x04axis\x18\x02\xa0\x01\x02*\x0f\n\x08keepdims\x18\x00\xa0\x01\x02'
         b'\nC\n\x0cfetch_name_0\x12\nglance_max"\tReduceMax*\x0b\n\x04axes@\x02\xa0\x01\x07*\x0f\n\x08keepdims\x18\x00\xa0\x01\x02'
@@ -37,17 +40,30 @@ def cut(idx: np.ndarray, score: np.ndarray, steps: int):
     return a, p
 
 
+def join(left, right, overlap: int):
+    """接起相邻两段的 (字, 分数)，左段最后 overlap 个位置和右段最前 overlap 个是同一处。
+    切口上的半个字会认错，所以找重叠处两段认得一模一样的最长一截，从它中间接。"""
+    same = left[0][-overlap:] == right[0][:overlap]
+    at, longest, start = overlap // 2, 0, 0  # 一处都不一样：从正中间接
+    for i, ok in enumerate([*same, False]):
+        if not ok:
+            if i - start > longest:
+                longest, at = i - start, (start + i) // 2
+            start = i + 1
+    return tuple(np.concatenate([a[:len(a) - overlap + at], b[at:]]) for a, b in zip(left, right))
+
+
 class Recognizer:
     """代替 RapidOCR 认字时的 infer_argmax：给一批图，返回 (每个位置是哪个字, 分数)。"""
 
     def __init__(self, path, dims: list, threads: int, open_session, sizes=SIZES):
         self.path, self.dims, self.threads, self.open, self.sizes = path, dims, threads, open_session, sizes
         self.data = path.read_bytes() + PICK
-        self.sessions: dict = {}  # 宽度 -> 模型；0 = 尺寸不定的
+        self.sessions: dict = {}  # 宽度 -> 模型
 
     def _session(self, width: int):
         if width not in self.sessions:
-            dims = {self.dims[0]: self.sizes[width], self.dims[3]: width} if width else None
+            dims = {self.dims[0]: self.sizes[width], self.dims[3]: width}
             self.sessions[width] = self.open(self.path, "auto", self.threads, dims=dims, data=self.data)
         return self.sessions[width]
 
@@ -55,7 +71,7 @@ class Recognizer:
         w = batch.shape[3]
         width = next((x for x in self.sizes if x >= w), 0)
         if not width:
-            return tuple(self._session(0).run(OUTPUTS, {"x": batch}))
+            return self._in_pieces(batch)
         rows, found = self.sizes[width], []
         for i in range(0, len(batch), rows):
             part = batch[i:i + rows]
@@ -64,6 +80,27 @@ class Recognizer:
             idx, score = self._session(width).run(OUTPUTS, {"x": full})
             found.append(cut(idx[:len(part)], score[:len(part)], steps_of(w)))
         return tuple(np.concatenate(x) for x in zip(*found))
+
+    def _in_pieces(self, batch: np.ndarray):
+        """太宽的：每行切成最宽一档那么宽的几段，认完再接起来。"""
+        width, steps = max(self.sizes), steps_of(batch.shape[3])
+        starts, pieces = [], []
+        for row in batch:
+            used = np.flatnonzero(row.any(axis=(0, 1)))  # 右边补的 0 不用认
+            end = used[-1] + 1 if len(used) else 0
+            starts.append(range(0, max(end - OVERLAP, 1), width - OVERLAP))
+            for x in starts[-1]:
+                piece = row[:, :, x:x + width]
+                pieces.append(np.pad(piece, ((0, 0), (0, 0), (0, width - piece.shape[2]))))
+        read = zip(*self(np.stack(pieces)))
+        idx, score = np.zeros((len(batch), steps + 1), np.int64), np.zeros((len(batch), steps + 1), np.float32)  # 多留一格给 cut
+        for r, row in enumerate(starts):
+            whole = next(read)
+            for _ in row[1:]:
+                whole = join(whole, next(read), OVERLAP // STEP)
+            n = min(len(whole[0]), steps + 1)
+            idx[r, :n], score[r, :n] = whole[0][:n], whole[1][:n]
+        return cut(idx, score, steps)
 
 
 def on_gpu(cfg) -> bool:

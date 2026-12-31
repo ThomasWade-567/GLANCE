@@ -119,6 +119,8 @@ def describe(event: dict) -> str:
         if event.get("state") == "appear":
             return tr("图标 {n} 出现", "Icon {n} appeared", n=event.get("name", ""))
         return tr("图标 {n} 消失", "Icon {n} disappeared", n=event.get("name", ""))
+    if kind == "focus" and event.get("moved"):
+        return str(event.get("text", ""))
     if kind == "focus":
         return tr("切换到 {a}", "Switched to {a}", a=app) + (tr("：{t}", ": {t}", t=event["title"]) if event.get("title") else "")
     if kind == "rule":

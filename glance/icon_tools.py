@@ -83,16 +83,8 @@ def capture(pack: str, name: str | None, dirs: list[Path]) -> Path | None:
     with mss.mss() as sct:  # mss 会把程序设成「感知 DPI」，坐标都是真实像素
         mon = sct.monitors[0]
         shot = np.asarray(sct.grab(mon))[:, :, :3].copy()  # BGR
-        primary = sct.monitors[1]
     # 和正常运行一样：屏蔽的软件先涂黑，再显示、再存图
     selection.black_out_saved(shot, windows.list_windows(), mon, windows.overlay_rects())
-    scale = None
-    try:
-        from .windows import screen_scale
-
-        scale = screen_scale(primary)
-    except Exception:
-        pass
 
     root = tk.Tk()
     root.overrideredirect(True)
@@ -149,6 +141,10 @@ def capture(pack: str, name: str | None, dirs: list[Path]) -> Path | None:
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{name}.png"
             icons.imwrite(path, shot[t:b, l:r])
+            try:  # 框的那块屏幕的缩放：几块屏幕可能各不一样
+                scale = windows.screen_scale({"left": l + mon["left"], "top": t + mon["top"], "width": r - l, "height": b - t})
+            except Exception:
+                scale = None
             meta_file = folder / "pack.json"
             if not meta_file.exists() and scale:
                 # 记下截图时屏幕的缩放比例，以后在别的缩放下也能找到
