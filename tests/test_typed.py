@@ -139,11 +139,13 @@ def run(rows, part, changed=(200, 260), told=()):
     out, ocr = [], TypedOCR(rows, part)
     window = dataclasses.replace(EDITOR, rect=(0, 0, 300, 100))
     pipe = make([FakeBackend()], Selection(DENY, []), lambda: ocr, Emitter(out.append), fake_win([window]))
+    pipe.monitor = {"left": 0, "top": 0, "width": 300, "height": 100}
+    pipe.screens = [(1, pipe.monitor)]
     for text, box in told:
         pipe.typed.remember(text, box)
     screen = np.zeros((100, 300, 3), np.uint8)
     pipe._latest = Captured(1, screen, 0.0, [window], None, wall=time.time())
-    pipe._read_region(ocr, Region(1, screen[30:75, changed[0]:changed[1]].copy(), changed[0], 30, [window], None, time.time(), still=True, frame_w=300))
+    pipe._read_region(ocr, Region(1, screen[30:75, changed[0]:changed[1]].copy(), changed[0], 30, [window], None, time.time(), still=True))
     for _ in range(2):
         for e in pipe._read_updates(ocr, pipe._latest):
             pipe._emit_text(e)
@@ -182,7 +184,7 @@ def test_pipeline_does_not_leak_what_was_typed():
 def test_half_a_neighbour_line_is_not_reported(lines, want):
     window = dataclasses.replace(EDITOR, rect=(0, 0, 300, 100))
     pipe = make([FakeBackend()], Selection(DENY, []), lambda: None, Emitter(lambda e: None), fake_win([window]))
-    reg = Region(1, np.zeros((60, 200, 3), np.uint8), 50, 20, [window], None, time.time(), still=True, frame_w=300)
+    reg = Region(1, np.zeros((60, 200, 3), np.uint8), 50, 20, [window], None, time.time(), still=True)
 
     class OCR:
         def read(self, pixels):
@@ -253,8 +255,59 @@ def test_pipeline_drops_scraps_when_only_the_background_moved(part, want):
             return [Line(part, 0, 10, 100, 30, 0.95)]
 
     pipe = make([FakeBackend()], Selection(DENY, []), OCR, Emitter(out.append), fake_win([window]))
+    pipe.monitor = {"left": 0, "top": 0, "width": 500, "height": 100}
+    pipe.screens = [(1, pipe.monitor)]
     pipe.typed.remember(LINE, WIDE)
-    pipe.regions.put(Region(1, np.zeros((45, 100, 3), np.uint8), 150, 30, [window], None, time.time(), still=True, frame_w=500))
+    pipe.regions.put(Region(1, np.zeros((45, 100, 3), np.uint8), 150, 30, [window], None, time.time(), still=True))
     threading.Timer(0.4, pipe._stop.set).start()
     pipe._ocr_loop(OCR())
     assert [e["text"] for e in out if e["type"] == "text"] == want
+
+
+OLD, OLD_BOX, SHORT_BOX = "要删除全部旧照片吗", (100, 40, 300, 60), (100, 40, 167, 60)
+
+
+def screen(*ink, background=255):
+    """一块画面：ink 里每个 (左, 右) 画几条竖线，当作字。返回 grab。"""
+    p = np.full((100, 500, 3), background, np.uint8)
+    for left, right in ink:
+        p[45:56, left:right:4] = 0
+    return lambda box: p[box[1]:box[3], box[0]:box[2]]
+
+
+def test_line_that_got_shorter():
+    t = Typed()
+    t.remember(OLD, OLD_BOX)
+    assert not t.changed("要删除", SHORT_BOX, True, 0)  # 没有画面，看不出来
+    assert not t.changed("要删除", SHORT_BOX, True, 0, screen((102, 298)))  # 后面的字还在，是 OCR 只读到半行
+    assert not t.changed("要删除", SHORT_BOX, True, 0, screen((102, 165), (280, 298)))  # 还剩一两个字
+    assert t.changed("要删除", SHORT_BOX, True, 0, screen((102, 165), (169, 171)))  # 真的空了，旁边是光标
+    t.remember("要删除", SHORT_BOX)
+    assert not t.changed("要删除", SHORT_BOX, True, 1, screen((102, 165)))  # 只报一次
+    assert t.changed(OLD, OLD_BOX, True, 2, screen((102, 298)))  # 又写回来了
+
+
+def test_shorter_line_on_other_backgrounds_and_in_the_middle():
+    gradient = np.linspace(255, 180, 500).astype(np.uint8)[None, :, None]
+    t = Typed()
+    t.remember(OLD, OLD_BOX)
+    assert t.changed("删除全部", (150, 40, 250, 60), True, 0, screen((152, 248), background=gradient))  # 居中的字，两头都空了
+    t = Typed()
+    t.remember(OLD, OLD_BOX)
+    noise = np.random.default_rng(1).integers(0, 255, (100, 500, 3), np.uint8)
+    assert not t.changed("要删除", SHORT_BOX, True, 0, screen((102, 165), background=noise))  # 照片上看不准，不报
+
+
+def test_only_a_mark_or_caret_went_away():
+    t = Typed()
+    t.remember("明天下午开会。", (100, 40, 240, 60))
+    assert not t.changed("明天下午开会", (100, 40, 220, 60), True, 0, screen((102, 218)))
+    t.remember("明天下午开会l", (100, 40, 240, 60))
+    assert not t.changed("明天下午开会", (100, 40, 220, 60), True, 0, screen((102, 218)))
+
+
+def test_shorter_line_still_never_gives_away_codes():
+    t = Typed()
+    t.remember("A7K9Q2 是你的取件码", (100, 40, 300, 60))
+    if mask.masking():
+        assert not t.changed("A7K9Q2", SHORT_BOX, True, 0, screen((102, 165)))

@@ -3,7 +3,7 @@
 运行：python -m tests.test_layout
 """
 
-from glance.layout import Line, merge_lines
+from glance.layout import Line, _usual_width, merge_lines, table_rows
 
 
 def texts(lines):
@@ -107,3 +107,57 @@ def test_terminal_rows_with_loose_boxes_rejoin():
         ("packed box-002 for shelf F, 123", 127, 404, 561, 438), ("items checked", 580, 404, 760, 437), ("[41/60]", 14, 406, 132, 437),
     ]) == ["[38/60] packed box-093 for shelf C, 114 items checked", "[39/60] packed box-029 for shelf D, 117 items checked",
            "[41/60] packed box-002 for shelf F, 123 items checked"]
+
+
+NAMES = ["Rocket Companies", "Rockwell Automation", "Roivant Sciences", "Rollins, Inc.", "Roper Technologies"]
+SECTORS = ["Financials", "Industrials", "Health Care", "Industrials", "Information Technology"]
+YEARS = ["1985", "1903", "2014", "1948", "1981"]
+
+
+def table(gap=8, step=24):
+    """名称、行业两列，后面是年份；格子和格子挨得很近。"""
+    out = []
+    for i, cells in enumerate(zip(NAMES, SECTORS, YEARS)):
+        x = 30
+        for text, wide in zip(cells, (160, 170, 40)):
+            out.append(Line(text, x, 20 + i * step, x + round(8.5 * _usual_width(text)), 40 + i * step))  # 普通字体：i 窄 m 宽
+            x += wide + gap
+    return out
+
+
+def test_table_cells_stay_apart():
+    """表格的一列单看上下两行，和折行的段落一样。"""
+    lines = table()
+    assert sorted(l.text for l in merge_lines(lines)) == sorted(NAMES + SECTORS + YEARS)
+
+
+def test_table_rows_put_cells_together():
+    rows = [[l.text for l in r] for r in table_rows(merge_lines(table()))]
+    assert rows == [list(r) for r in zip(NAMES, SECTORS, YEARS)]
+
+
+def test_empty_cells_do_not_break_the_row():
+    lines = [l for l in table() if l.text not in ("Industrials", "1903")]
+    rows = [[l.text for l in r] for r in table_rows(merge_lines(lines))]
+    assert rows == [["Rocket Companies", "Financials", "1985"], ["Rockwell Automation"], ["Roivant Sciences", "Health Care", "2014"],
+                    ["Rollins, Inc."], ["1948"], ["Roper Technologies", "Information Technology", "1981"]]
+
+
+def test_cells_right_next_to_each_other_stay_apart():
+    lines = [Line(t, 30, 20 + i * 24, 98, 40 + i * 24) for i, t in enumerate(["6317907", "6317910", "6317915", "6317924"])]
+    lines += [Line(t, 101, 20 + i * 24, 101 + 9 * len(t), 40 + i * 24) for i, t in enumerate(["Amapa", "Mato Grosso", "Para", "Maranhao"])]
+    assert len(merge_lines(lines)) == 8
+
+
+def test_two_paragraphs_side_by_side_still_merge():
+    text = ["这个框架可以自动记住每一个组件的状态，", "并且在它们发生变化的时候只更新需要更新", "的那一部分，所以大型的应用也不会因为组", "件太多而变慢"]
+    lines = [Line(t.replace("，", "的"), x, 20 + i * 24, x + 16 * len(t), 40 + i * 24) for x in (30, 400) for i, t in enumerate(text)]
+    assert len(merge_lines(lines)) == 2
+    assert [len(r) for r in table_rows(merge_lines(lines))] == [1, 1]
+
+
+def test_middle_of_a_split_line_is_not_a_wrap():
+    """一行字被切成几段时，中间那段不和上一行拼。"""
+    lines = [Line("on the filesystem, can be used", 30, 20, 270, 40), Line("by extensions to improve", 290, 20, 480, 40),
+             Line("information", 290, 44, 380, 64), Line("debugging", 30, 44, 275, 64)]
+    assert "by extensions to improve information" not in [l.text for l in merge_lines(lines)]

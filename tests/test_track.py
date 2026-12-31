@@ -317,6 +317,9 @@ class Ctx:
         self.events, self.t = [], 1000.0
         self.log = logging.getLogger("glance.test")
 
+    def slower(self):
+        return 1
+
     def emit(self, type, **fields):
         self.events.append({"type": type, **fields})
 

@@ -125,6 +125,7 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 | `title` | string | 窗口标题（可选）。`glance-config.json` 里设置 `"focus_title": false` 时不带；用户屏蔽的软件一律不带 |
 | `screen` | int | 窗口中心所在的屏幕 |
 | `retitled` | bool | v0.5 新增：`true` = 没换窗口，只是标题变了（如记事本存盘后），新标题保持 1 秒才发；真的换窗口时不输出。被屏蔽的软件、关了 `focus_title` 时不发 |
+| `moved` | bool | v1.0 新增：`true` = 没换窗口，只是它被拖到了另一块屏幕，`screen` 是新的那块；在新屏幕上待住 0.5 秒才发。真的换窗口时不输出。白名单模式下另外还有 `window` 事件 |
 | `closed` | string | v0.5 新增：上一个前台窗口关掉了（或藏起来了，比如缩到托盘），如 `"notepad.exe — hello.txt - 记事本"`，跟着下一个 `focus` 一起发。被屏蔽的软件只写程序名。没关时不输出。切到别的虚拟桌面不算 |
 
 切到 Glance 自己打印字的黑窗口时，`focus` 的 `app` 是 `glance-console`，不带标题；这个窗口里的内容不会被读。
@@ -210,14 +211,15 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 | `duration_s` | float | `turn`：转了多久；`move_stop`：走了多久；`move_start` 是 0 |
 | `text` | string | 如 `视角向左转约 40°`、`开始往前走`、`停下了（往前走了约 3 秒）` |
 
-### `trend`：数字或进度条在升、在降、掉得很快（v0.7 新增）
+### `trend`：数字或进度条在升、在降、掉得很快（v0.7 新增），或者只变了颜色（v1.0，试验）
 
-同一个地方的数字（`source: "core:ocr-trend"`）或横着的进度条（`source: "core:bars"`）连着往一个方向变。同一次升降只报一次；降了以后又掉得很快，会再报一次。配置最外层写 `"trends": false` 就不看。
+同一个地方的数字（`source: "core:ocr-trend"`）或横着的进度条（`source: "core:bars"`）连着往一个方向变。同一次升降只报一次；降了以后又掉得很快，会再报一次。打开 `"color_changes": true`（试验，默认关）后，一小块只变了颜色时（`source: "core:colors"`，如状态灯由绿变红），停稳约 1.5 秒后报一次，没有 `start`、`end`、`seconds`。配置最外层写 `"trends": false` 就都不看。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| `what` | string | `number`（数字）或 `bar`（进度条） |
-| `change` | string | `rise`（在升）、`fall`（在降）或 `drop`（掉得很快：3 秒内少了三成以上） |
+| `what` | string | `number`（数字）、`bar`（进度条）或 `color`（颜色） |
+| `change` | string | `rise`（在升）、`fall`（在降）、`drop`（掉得很快：3 秒内少了三成以上）或 `color`（变了颜色） |
+| `from_color`、`to_color` | string | 只有变色时有：`red`、`orange`、`yellow`、`green`、`cyan`、`blue`、`purple`、`pink`、`black`、`gray`、`white` |
 | `start`、`end` | float | 从多少，到多少（报的那一刻，之后可能还在变）。进度条是填满的百分比，看不出总长时按见过的最长算 |
 | `seconds` | float | 用了几秒 |
 | `label` | string | 可选：数字同一行里的字，或者紧挨着的一行短字，如 `km/h`。只是位置挨着，不一定是它的名字 |
@@ -226,7 +228,7 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 
 ### `state`：状态变了（v0.5 新增）
 
-`builtin:mcp` 发出（`source: "builtin:mcp"`，`priority: "high"`），给 MCP 推送用。前台程序、窗口标题、画面标签或开始走/停下变了，并且稳住 `settle_s` 秒（默认 2）后才发；两条之间至少隔 `min_gap_s` 秒（默认 5），中间的变化合成一条。
+`builtin:mcp` 发出（`source: "builtin:mcp"`，`priority: "high"`），给 MCP 推送用。前台程序、窗口标题、画面标签或开始走/停下变了，并且稳住 `settle_s` 秒（默认 2）后才发；两条之间至少隔 `min_gap_s` 秒（默认 5），中间的变化合成一条。换了程序、但别的一直在变（游戏里走走停停）时，最多等两倍 `settle_s` 就先说换了程序，走动稳住了再说。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
@@ -235,13 +237,27 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 
 ### `watch`：盯着的一件事结束了（v0.6.5 新增）
 
-`builtin:mcp` 发出（`source: "builtin:mcp"`，`priority: "high"`），一件 `watch` 结束时发一次：字出现了或不见了、到时间没等到、窗口关了。取消的不发。
+`builtin:mcp` 发出（`source: "builtin:mcp"`，`priority: "high"`），一件 `watch` 结束时发一次：字出现了或不见了、数字到线了（v1.0）、到时间没等到、窗口关了。取消的不发。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `watch` | int | 第几件 |
 | `app` | string | 盯的是哪个软件 |
 | `text` | string | 发生了什么，如 `watch 1 done: "下载完成" appeared in chrome.exe at (820,140), …` |
+
+### `follow`：盯住的东西有了动静（v1.0 新增）
+
+`builtin:mcp` 发出（`source: "builtin:mcp"`，`priority: "high"`），只在 `follow` 工具盯着一个东西的时候有。AI 自己叫停的不发。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `change` | 字符串 | `moving` 自己动了，`turned` 换了方向，`stopped` 停了，`hidden` 被挡住，`back` 又看见了。下面这些表示结束：`left` 离开画面，`lost` 跟丢，`time` 到时间，`person` 认出是人，`stop` 换成盯别的，`error` 出错 |
+| `name` | 字符串 | 它叫什么 |
+| `direction` | 字符串（可选） | `moving` / `turned`：扣掉镜头的移动后往哪边去，如 `right`、`up_left`；`left`：从哪边出去的 |
+| `bbox` | 列表 | 它现在（或最后看到时）的位置，`[x, y, w, h]`，虚拟桌面像素 |
+| `region` | 字符串 | 同上，**窗口里**的九宫格 |
+| `app` | 字符串 | 在哪个程序里 |
+| `text` | 字符串 | 一句英文，如 `car started moving right by itself (estimate, …)` |
 
 ### `features`：连着哪些 AI、开着哪些功能（v0.6.5 新增）
 
@@ -252,6 +268,18 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 | `ai` | list | 连着的 AI 助手的名字，可以是空的 |
 | `on` | list | `uia`、`objects`、`motion` 里开着的；不允许 AI 开关时（`"ai_auto": false`）是空的 |
 | `text` | string | 如 `AI connected: Claude Code; on: text, objects` |
+
+### `download`：正在下载模型（v1.0 新增）
+
+`builtin:objects` 发出，`priority: "low"`：要下载模型时开始一次，之后每多 1%（至少隔 1 秒）一次，最后一次说结果。图形界面把它显示在首页。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `what` | string | 给哪个功能下载，现在只有 `objects` |
+| `state` | string | `downloading` / `done` / `failed` |
+| `done_mb`、`total_mb` | int | 下好了多少、一共多少（MB，约数） |
+| `error` | string | 只有 `failed` 时有：为什么 |
+| `text` | string | 如 `Downloading object models: 320 of 911 MB` |
 
 ### `digest`：次要事件的摘要（v0.4 新增）
 
@@ -273,8 +301,8 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| `state` | string | `start`、`stop`、`plugin_disabled` 或 `model_budget_reached`（v0.3 新增：模型今天的调用次数或花费到了上限，明天 0 点后恢复） |
-| `detail` | string | 补充信息，如 GLANCE 版本号、被禁用的是哪个插件 |
+| `state` | string | `start`、`waiting`（v1.0 新增：选好的显示器没接上，到 `start` 之前什么都不看）、`stop`、`plugin_disabled`、`model_budget_reached`（v0.3 新增：模型今天的调用次数或花费到了上限，明天 0 点后恢复）或 `recovered`（v1.0 新增：Glance 的某一部分出错后重新开始了，`detail` 是哪一部分、什么错） |
+| `detail` | string | 补充信息，如 GLANCE 版本号、被禁用的是哪个插件、为什么在等 |
 | `screens` | list | 只有 `start` 带：每块观察的屏幕一项，`{"screen", "left", "top", "width", "height", "scale"}`。`scale` 是 Windows 显示缩放百分比，查不到为 `null` |
 | `backend` | string | 只有 `start` 带（v0.3 新增）：实际使用的截屏方式：黑名单模式 `dxgi` 或 `mss`，白名单模式 `wgc` 或 `printwindow` |
 | `max_fps` | float | 只有 `start` 带（v0.3 新增）：每秒最多截几帧（自适应的上限；用了 `--interval` 时是 `1/interval`） |
@@ -302,6 +330,7 @@ GLANCE 发现的每一样东西都以「事件」的形式发出：一个小的 
 | `ocr_reused` | int | v0.4 新增：和最近识别过的区域一模一样、直接用了上次结果的区域数；配置 `"ocr"` 不是 `"full"` 时没有这个字段 |
 | `uia_ms` | float | v0.4 新增：平均每次 UIA 读窗口用了多少毫秒；没开 UIA 时没有这个字段 |
 | `uia_limits` | int | v0.4 新增：UIA 读的时候碰到上限（深度 12、500 个控件、150 毫秒）的次数；没开 UIA 时没有这个字段 |
+| `slower` | int | v1.0 新增：电脑忙，Glance 放慢到了二分之一（`2`）或四分之一（`4`）；没放慢时没有这个字段 |
 | `threads` | object | v0.5 新增：每组线程占整台电脑 CPU 的百分比，最忙的在前，如 `{"session-intra-op": 8.1, "capture": 2.0}`。库自己开的线程写线程名（`session-intra-op` = onnxruntime 算 OCR）或所在的 dll（如显卡驱动），查不到写 `native`。只有 Windows 上有，下面几个也是 |
 | `mem_mb` | int | v0.5 新增：Glance 用的内存（MB） |
 | `gpu` / `gpu_total` | float | v0.5 新增：Glance 自己 / 整台电脑的显卡占用（%），和任务管理器一样取最忙的引擎；没有显卡计数器时没有 |

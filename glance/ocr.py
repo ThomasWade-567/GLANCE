@@ -15,7 +15,8 @@ CPU 时间少 76%~84%，认出的字和 v0.3 一样（中文小字反而更准�
 - "ocr"："full"（默认，整屏变化区域都识别）/ "rules"（只做规则包里的 ocr 规则）/ "off"（完全不做 OCR）
 - "ocr_reread"：置信度低于这个值的行，从原图裁出来放大 2 倍再认一次，取把握高的那次（默认 0.8；0 = 不重读）。
   每次识别最多重读 REREAD_MAX 行（每行只做识别、不找文字，几毫秒）。
-- "ocr_device"："auto"（默认，装了显卡版 onnxruntime 就用显卡，见 gpu.bat）/ "cpu"。显卡上整屏识别从几秒变成不到一秒。
+- "ocr_device"："auto"（默认，装了显卡版 onnxruntime、显卡至少有 4 GB 显存就用显卡，见 gpu.bat）/ "gpu"（显存少也用）/ "cpu"。
+  显卡上整屏识别从几秒变成不到一秒，要占约 2.6 GB 显存；核显没有自己的显存，会占掉这么多内存，所以默认不用。
 - "ocr_confirm"：一行字要连续几轮都看到才报（默认 2；1 = 不确认，读到就报）。逻辑在 confirm.py。
 """
 
@@ -42,7 +43,7 @@ ELLIPSIS = ("...", "…", "..")
 log = logging.getLogger("glance.ocr")
 
 MODES = ("full", "rules", "off")
-DEVICES = ("auto", "cpu")
+DEVICES = ("auto", "gpu", "cpu")
 DEFAULT_MIN_SIDE = 736  # RapidOCR 自带的值（Det.limit_side_len，limit_type = min）
 DEFAULT_THREADS = 4
 MAX_SIDE = 2000  # RapidOCR 的 Global.max_side_len：更大的图先缩小到这么大
@@ -75,7 +76,7 @@ class Settings:
     min_side: int = 0  # 找文字前把短边放大到至少这么多像素；0 = 不放大
     reread: float = DEFAULT_REREAD  # 置信度低于这个的行放大重读；0 = 不重读
     confirm: int = DEFAULT_CONFIRM  # 一行字连续几轮看到才报；1 = 读到就报
-    device: str = "auto"  # auto = 有显卡版 onnxruntime 就用显卡；cpu = 只用处理器
+    device: str = "auto"  # auto = 有显卡版 onnxruntime、显存够就用显卡；gpu = 显存少也用；cpu = 只用处理器
 
 
 V03 = Settings(threads=None, cls=True, mode="full", min_side=DEFAULT_MIN_SIDE, reread=0.0, confirm=1, device="cpu")
@@ -119,8 +120,8 @@ def settings(config: dict) -> Settings:
     s.confirm = confirm
     device = config.get("ocr_device", s.device)
     if device not in DEVICES:
-        raise ValueError(tr('glance-config.json 里的 ocr_device 只能是 "auto" 或 "cpu"，现在是 {v!r}',
-                            'ocr_device in glance-config.json must be "auto" or "cpu", not {v!r}', v=device))
+        raise ValueError(tr('glance-config.json 里的 ocr_device 只能是 "auto"、"gpu" 或 "cpu"，现在是 {v!r}',
+                            'ocr_device in glance-config.json must be "auto", "gpu" or "cpu", not {v!r}', v=device))
     s.device = device
     return s
 
@@ -183,7 +184,7 @@ class OCR:
             params["Det.limit_side_len"] = MAX_SIDE
         elif min_side != DEFAULT_MIN_SIDE:
             params["Det.limit_side_len"] = min_side
-        self.gpu = _patch_rapidocr() and device == "auto" and gpu.available()
+        self.gpu = _patch_rapidocr() and (gpu.room(gpu.OCR_MB) if device == "auto" else device == "gpu" and gpu.available())
         if self.gpu:
             params["EngineConfig.onnxruntime.use_dml"] = True
             params["EngineConfig.onnxruntime.dml_ep_cfg"] = {"performance_preference": "high_performance", "device_filter": "gpu"}

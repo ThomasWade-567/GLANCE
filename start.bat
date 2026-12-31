@@ -46,8 +46,13 @@ if /i "%~1"=="record" (
     ".venv\Scripts\python.exe" -m eval.record
     goto end
 )
+:run
 ".venv\Scripts\python.exe" -m glance %*
-goto end
+rem 75 = GLANCE hit an error it can't fix while running (or the monitors changed): start it again.
+if not %errorlevel%==75 goto end
+echo [GLANCE] Starting again in 5 seconds, press Ctrl+C to stop ...
+timeout /t 5 /nobreak >nul
+goto run
 
 :gui
 start "" ".venv\Scripts\pythonw.exe" -m glance gui

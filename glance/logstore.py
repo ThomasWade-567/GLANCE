@@ -3,7 +3,9 @@
 日志文件夹里有什么：
 - glance-*.log / glance-*.jsonl：识别到的文字（builtin:logfile）；配置里自己起的文件名也算
 - memory.db：长期记忆（builtin:memory），它自己按 days / max_mb 清理，见 memory.py
+- watches.json：AI 交代盯着的事（见 watch.py），重启后接着盯用；它自己清理
 - perf-*.jsonl：性能数字，没有屏幕内容
+- crashes.log：图形界面记下的，看屏幕的进程什么时候意外停下、当时的最后几行提示（见 gui.Engine）
 - model-usage.jsonl：调用模型的次数和花费，没有屏幕内容。每天的花费上限靠它算，所以从不删
 - glance-mcp.json、glance-ask.json：正在运行的 Glance 的端口，自己会删
 
@@ -25,13 +27,16 @@ from pathlib import Path
 from .i18n import tr
 from .memory import DB_FILE
 from .model_plugin import USAGE_FILE
+from .watch import FILE as WATCH_FILE
 
 NEW_DAYS = 90  # 全新安装时写进配置的保留天数
 MAX_MB = 1000.0
 CLEAN_S = 3600.0
 DELETING = ".deleting"  # 正在删的文件先改成这个名字；删到一半断电，下次接着删
-OURS = re.compile(r"(glance|perf)-\d{8}-\d{6}\.(log|jsonl)")
+CRASHES = "crashes.log"
+OURS = re.compile(r"(glance|perf)-\d{8}-\d{6}\.(log|jsonl)|crashes\.log")
 MEMORY = (DB_FILE, DB_FILE + "-journal", DB_FILE + "-wal", DB_FILE + "-shm")
+WATCHES = (WATCH_FILE, WATCH_FILE + ".part")
 KEPT = (USAGE_FILE, "glance-mcp.json", "glance-ask.json")
 
 
@@ -62,7 +67,7 @@ def first_setup(before: dict, after: dict, log_dir: Path = Path("logs")) -> None
 
 def files(log_dir: Path) -> list[Path]:
     """Glance 自己起名的日志，包括上次没删完的。旧的在前。"""
-    found = [p for p in _entries(log_dir) if p.name.endswith(DELETING) and p.name.removesuffix(DELETING) not in MEMORY or OURS.fullmatch(p.name)]
+    found = [p for p in _entries(log_dir) if p.name.endswith(DELETING) and p.name.removesuffix(DELETING) not in (*MEMORY, *WATCHES) or OURS.fullmatch(p.name)]
     return sorted(found, key=lambda p: (_stat(p)[1], p.name))
 
 
@@ -89,7 +94,7 @@ def named(config: dict, log_dir: Path) -> tuple[list[Path], list[Path]]:
             continue
         name = (p.get("options") or {}).get("path")
         path = log_dir / name if isinstance(name, str) and name else None
-        if path is None or not path.is_file() or path.name in (*MEMORY, *KEPT):
+        if path is None or not path.is_file() or path.name in (*MEMORY, *WATCHES, *KEPT):
             continue
         where = inside if path.resolve().is_relative_to(log_dir.resolve()) else outside
         if path not in where:
@@ -153,26 +158,33 @@ def clean_in_background(log_dir: Path, s: Settings, active) -> None:
 
 # ---- 清空记录 ----
 
-def _all(config: dict, log_dir: Path) -> tuple[list[Path], list[Path]]:
-    """（日志，长期记忆）"""
+def _all(config: dict, log_dir: Path) -> tuple[list[Path], list[Path], list[Path]]:
+    """（日志，长期记忆，盯着的事）"""
     logs = files(log_dir)
     logs += [p for p in named(config, log_dir)[0] if p not in logs]
-    names = {n + end for n in MEMORY for end in ("", DELETING)}
-    return logs, [p for p in _entries(log_dir) if p.name in names]
+
+    def those(names):
+        return [p for p in _entries(log_dir) if p.name.removesuffix(DELETING) in names]
+
+    return logs, those(MEMORY), those(WATCHES)
 
 
 def survey(config: dict, log_dir: Path) -> dict:
     """现在存了什么：个数、大小，和清空时不会动的文件。"""
-    logs, memory = _all(config, log_dir)
-    known = {p.resolve() for p in (*logs, *memory)}
+    logs, memory, watches = _all(config, log_dir)
+    known = {p.resolve() for p in (*logs, *memory, *watches)}
     return {"logs": len(logs), "log_bytes": sum(_stat(p)[0] for p in logs),
-            "memory": bool(memory), "memory_bytes": sum(_stat(p)[0] for p in memory),
+            "memory": bool(memory), "memory_bytes": sum(_stat(p)[0] for p in memory), "watches": bool(watches),
             "others": [p.name for p in _entries(log_dir) if p.name not in KEPT and p.resolve() not in known],
             "outside": [str(p) for p in named(config, log_dir)[1]]}
 
 
 def clear(config: dict, log_dir: Path) -> dict:
-    """删掉全部日志和长期记忆。调用前看屏幕的进程要先停下。返回删了几个、哪些没删掉。"""
-    logs, memory = _all(config, log_dir)
-    failed = [p.name for p in (*logs, *memory) if not erase(p)]
-    return {"logs": sum(p.name not in failed for p in logs), "memory": bool(memory) and not any(p.name in failed for p in memory), "failed": failed}
+    """删掉全部日志、长期记忆和 AI 交代盯着的事。调用前看屏幕的进程要先停下。返回删了几个、哪些没删掉。"""
+    logs, memory, watches = _all(config, log_dir)
+    failed = [p.name for p in (*logs, *memory, *watches) if not erase(p)]
+
+    def gone(paths):
+        return bool(paths) and not any(p.name in failed for p in paths)
+
+    return {"logs": sum(p.name not in failed for p in logs), "memory": gone(memory), "watches": gone(watches), "failed": failed}

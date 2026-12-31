@@ -82,20 +82,20 @@ class Player:
         return WinApi(lambda: list(self.clip.windows), foreground, app_at, rect)
 
 
-def eval_config(config: dict, apps: list[str], out: Path) -> dict:
+def eval_config(config: dict, apps: list[str], out: Path, pace: str = "full") -> dict:
     """平时的配置，去掉会联网、会占端口、会读真屏幕的部分，加上记录事件的插件。"""
     plugins = [p for p in config.get("plugins", []) if p.get("name") in KEEP_PLUGINS]
     plugins.append({"name": "builtin:logfile", "enabled": True, "options": {"format": "jsonl", "path": str(out)}})
-    return {**config, "mode": "deny", "apps": apps, "monitor": 0, "uia": {"enabled": False}, "plugins": plugins}
+    return {**config, "mode": "deny", "apps": apps, "monitor": 0, "uia": {"enabled": False}, "plugins": plugins, "pace": pace}
 
 
-def play(folder: Path, out: Path) -> None:
+def play(folder: Path, out: Path, pace: str = "full") -> None:
     """在这个进程里放一段。glance.__main__ 只能在主线程里跑一次，所以每段用一个新进程。"""
     from glance import __main__ as app, backends, pipeline, selection
 
     player = Player(folder)
     info = player.clip.info
-    config = eval_config(selection.read_config(), info["apps"], out.resolve())
+    config = eval_config(selection.read_config(), info["apps"], out.resolve(), pace)
     selection.read_config = lambda path=None: config
     selection.load = lambda path=None: selection.Selection(selection.DENY, info["apps"], 0)
     app.monitors = lambda n=0: (info["monitor"], [(i, s) for i, s in info["screens"]])
@@ -228,10 +228,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m eval.run", description="Run GLANCE on recorded clips and score it")
     parser.add_argument("clips", nargs="*", type=Path, help="clip folders (default: all in eval/clips)")
     parser.add_argument("--score-only", action="store_true", help="score the events of the last run again, don't play the clips")
+    parser.add_argument("--pace", choices=("full", "slow", "slowest"), default="full", help="run as slowly as when the PC is busy (see glance/pace.py)")
     parser.add_argument("--play", type=Path, help=argparse.SUPPRESS)  # 内部用：在这个进程里放一段
     args = parser.parse_args()
     if args.play:
-        return play(args.play, args.play / "events.jsonl")
+        return play(args.play, args.play / "events.jsonl", args.pace)
 
     folders = args.clips or sorted(p.parent for p in CLIPS.glob("*/clip.jsonl") if p.parent.suffix != ".tmp")
     if not folders:
@@ -242,7 +243,7 @@ def main() -> None:
         if not args.score_only:
             events_path.unlink(missing_ok=True)
             print(f"playing {folder.name} ...", flush=True)
-            done = subprocess.run([sys.executable, "-m", "eval.run", "--play", str(folder.resolve())], capture_output=True)
+            done = subprocess.run([sys.executable, "-m", "eval.run", "--pace", args.pace, "--play", str(folder.resolve())], capture_output=True)
             if done.returncode or not events_path.exists():
                 sys.exit(f"{folder.name} failed:\n{(done.stdout + done.stderr).decode('utf-8', 'replace')}")
         if answers_path.exists():

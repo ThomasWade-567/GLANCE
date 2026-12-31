@@ -324,7 +324,7 @@ def reread(part, left=80, width=60, height=40, first="您的验证码是 482913 
 
     def read(line, l, t, w, h):
         ocr.lines = [line]
-        out = pipe._read_region(ocr, Region(1, np.full((h, w, 3), l, np.uint8), l, t, [window], None, time.time(), still=True, frame_w=200))
+        out = pipe._read_region(ocr, Region(1, np.full((h, w, 3), l, np.uint8), l, t, [window], None, time.time(), still=True))
         for e in out:
             x, y, bw, bh = e.bbox
             pipe.masked.note(e.text, (x, y, x + bw, y + bh))

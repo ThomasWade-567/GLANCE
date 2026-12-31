@@ -135,11 +135,11 @@ def run_change(first, part, then):
             pipe.masked.note(e.text, box)
             pipe._emit_text(e)
 
-    emit(pipe._read_region(ocr, Region(1, frame.copy(), 0, 0, [window], None, time.time(), still=True, frame_w=200)))
+    emit(pipe._read_region(ocr, Region(1, frame.copy(), 0, 0, [window], None, time.time(), still=True)))
     ocr.full = then
     frame[:] = 1
     small = frame[30:70, 80:140].copy()
-    emit(pipe._read_region(ocr, Region(2, small, 80, 30, [window], None, time.time(), still=True, frame_w=200)))
+    emit(pipe._read_region(ocr, Region(2, small, 80, 30, [window], None, time.time(), still=True)))
     before = len(events)
     for _ in range(2):
         for e in pipe._read_updates(ocr, pipe._latest):
@@ -169,5 +169,5 @@ def test_calculator_results_are_not_held():
     ocr.part = "= 59,969,536"
     pipe = make([FakeBackend()], Selection(DENY, []), lambda: ocr, got.append, fake_win([window]))
     pipe.updates.remember("sqr( 7744 )", (0, 40, 200, 60))
-    ready = pipe._read_region(ocr, Region(1, np.zeros((40, 60, 3), np.uint8), 80, 30, [window], None, time.time(), still=True, frame_w=200))
+    ready = pipe._read_region(ocr, Region(1, np.zeros((40, 60, 3), np.uint8), 80, 30, [window], None, time.time(), still=True))
     assert [e.text for e in ready] == ["= 59,969,536"] and not pipe.updates._waiting

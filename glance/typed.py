@@ -7,6 +7,7 @@
 - 光标一闪一闪不算变，也不会让它反复重读；光标常在字的右边，所以同一行里先后变过的地方合成一块等；
 - 只有数字变了的行归 figures.Updates 管；
 - 背景在动（半透明的卡片后面有动画）时，变化区域会把没变的字切成半截：和报过的那行同一个位置、同样的字，不再报（repeats）；
+- 一行字删短了（「要删除全部照片吗」变成「要删除」）也报，但要原来有字的地方现在真的空了：OCR 有时只读到半行，那里其实还有字；
 - 重读时只带上面几行，说明可能在更远的地方，所以没有说明、又像验证码的不报（完整模式照报）。
 """
 
@@ -27,6 +28,7 @@ TALLER = 1.25  # 合起来的高度不超过原来的这么多倍，才算同一
 ALIGN = 0.35  # 两行的头或尾相差不超过行高的这么多倍，算对齐
 SAME = 0.9  # 和报过的有这么像，就是同一行字（OCR 每次读的会差一点）
 MEND = 4  # 报过的那半截至少这么多个字，才看得出是同一行
+EDGE = 8  # 左右相邻的像素相差不超过这么多，就是空的地方（渐变的背景也算空）
 SLACK = 3  # 按位置估出来的那一截，两边各放宽几个字
 KEEP_LINES = 500
 KEEP_WAITING = 20
@@ -70,6 +72,17 @@ def _longer(old: str, new: str) -> bool:
     """old 是 new 的一截：以前只报了半句（「天先写到这里」），哪怕只差一个字也要再报。只差标点不算；行尾的光标常被读成 l、I、1，也不算。"""
     at = new.find(old) if old else -1
     return at >= 0 and any(c.isalnum() for c in new[:at] + new[at + len(old):].strip("lI1i"))
+
+
+def _empty(pixels: np.ndarray, old, new) -> bool:
+    """old 那一片（pixels）里，除了 new 这行字和它旁边的光标，什么都没有。"""
+    if pixels.shape[1] < 2:
+        return False
+    edges = (cv2.absdiff(pixels[:, 1:], pixels[:, :-1]) > EDGE).any(axis=2)
+    near = (new[3] - new[1]) // 3
+    l, t, r, b = (max(v, 0) for v in (new[0] - near - old[0], new[1] - near - old[1], new[2] + near - old[0], new[3] + near - old[1]))
+    edges[t:b, l:r] = False
+    return not edges.any()
 
 
 def _size(ch: str) -> int:
@@ -208,11 +221,13 @@ class Typed:
             old = [_plain(t) for t, b in self._lines if same_row(b, box)]
         return any(len(o) >= MEND and _longer(o, new) for o in old)
 
-    def changed(self, text: str, box, words: bool, now: float) -> bool:
-        """重读到的完整一行要不要报。"""
+    def changed(self, text: str, box, words: bool, now: float, grab=None) -> bool:
+        """重读到的完整一行要不要报。grab(框) = 那里现在的像素；不给就看不出是不是删短了。"""
         if not words or masking() and (code_alone(text) or _CODE.search(text) or _code_like(text, "")):
             return False
         new = _plain(text)
         with self._lock:
+            if grab is not None:  # 删短了：原来的长句不在了，忘掉它，以后再写回来也要报
+                self._lines = [n for n in self._lines if not (same_row(n[1], box) and _longer(new, _plain(n[0])) and _empty(grab(n[1]), n[1], box))]
             old = [_plain(t) for t, b in self._lines if same_row(b, box)]
         return not any(new in o or _shape(new) == _shape(o) or not _longer(o, new) and SequenceMatcher(None, o, new, False).ratio() >= SAME for o in old)

@@ -23,6 +23,7 @@ from .i18n import tr
 from .track import overlap
 
 MODEL = "qwen3.5:2b-q8_0"
+MODEL_MB = 2700  # 下载前告诉用户有多大（Ollama 网站上写的）
 NUM_CTX = 2048  # 一张小图加一句话够用；越长越占显存
 SIDE = 448  # 裁下来的图最长边缩到这么多像素
 NEED_MB = 4500  # 剩这么多显存才加载（模型约占 3100，再给别的程序留一些）
@@ -40,6 +41,15 @@ def wanted(options: dict) -> bool:
     """builtin:objects 的选项里开没开 second_look。写成 {"enabled": false, ...} 是关掉但留着别的设置。"""
     value = options.get("second_look")
     return value.get("enabled", True) is not False if isinstance(value, dict) else bool(value)
+
+
+def download_mb(options: dict) -> int:
+    """开了 second_look 的话要下载多少 MB：Ollama 里已经有这个模型，或者换成了自己选的模型时是 0。"""
+    value = options.get("second_look")
+    value = value if isinstance(value, dict) else {}
+    if value.get("model", MODEL) != MODEL or value.get("download", True) is False:
+        return 0
+    return 0 if MODEL in providers.Ollama(MODEL, value.get("base_url")).have() else MODEL_MB
 
 
 def question(name: str) -> str:
@@ -149,8 +159,12 @@ class SecondLook:
             while not stop.is_set():
                 self._wake.wait(CHECK)
                 self._wake.clear()
-                while not stop.is_set() and self.step(log):
-                    pass
+                try:
+                    while not stop.is_set() and self.step(log):
+                        pass
+                except Exception as e:  # 当作这次没问成，过一会儿再加载
+                    log.warning(tr("再看一眼：出错了，过一会儿再试：%s", "Second look: error, trying again later: %s"), e)
+                    self.rest_until = self.clock() + REST
         finally:
             self._unload()
 

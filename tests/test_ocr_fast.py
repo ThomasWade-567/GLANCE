@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import cv2
 import numpy as np
 import onnxruntime
 import pytest
@@ -36,9 +37,9 @@ def batch(n, width):
 
 def test_picking_inside_the_model_gives_the_same_answer(engine):
     asked = []
-    fast, x = recognizer({}, asked), batch(4, 406)
+    fast, x = recognizer({406: 4}, asked), batch(4, 406)
     (a, p), (b, q) = engine.infer_argmax(x), fast(x)
-    assert (a == b).all() and (p == q).all() and asked == [None]
+    assert (a == b).all() and np.allclose(p, q, atol=1e-5) and asked == [{DIMS[0]: 4, DIMS[3]: 406}]
 
 
 def test_sizes_are_rounded_up_and_the_extra_is_cut_off(engine):
@@ -48,8 +49,6 @@ def test_sizes_are_rounded_up_and_the_extra_is_cut_off(engine):
         idx, score = fast(batch(n, w))
         assert idx.shape == score.shape == engine.infer_argmax(batch(n, w))[0].shape
     assert asked == [{DIMS[0]: 4, DIMS[3]: 480}]  # 三种尺寸只开一个模型
-    fast(batch(1, 500))
-    assert asked[1:] == [None]  # 比最宽的一档还宽：尺寸不定的模型
 
 
 def test_a_character_just_past_the_end_is_kept():
@@ -63,6 +62,43 @@ def test_rows_done_in_parts_come_back_in_order():
     whole, parts, x = recognizer({640: 5}, []), recognizer({640: 2}, []), batch(5, 600)
     (a, p), (b, q) = whole(x), parts(x)
     assert (a == b).all() and np.allclose(p, q, atol=1e-3)
+
+
+def text_line(width):
+    """一张画着字的图（高 48，已经是模型要的样子）。"""
+    img = np.full((48, width, 3), 255, np.uint8)
+    words = [f"item {n} costs {n * 37}" for n in range(1, 99)]
+    while cv2.getTextSize(" ".join(words), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 2)[0][0] > width - 12:  # 不留半个字
+        words.pop()
+    text = " ".join(words)
+    cv2.putText(img, text, (6, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+    return img.transpose(2, 0, 1).astype(np.float32) / 127.5 - 1
+
+
+def test_very_wide_lines_are_read_in_pieces_without_another_model(engine):
+    asked = []
+    fast, x = recognizer({1120: 3}, asked), np.zeros((3, 3, 48, 4000), np.float32)
+    for row, width in zip(x, (700, 1130, 4000)):
+        row[:, :, :width] = text_line(width)
+    (a, p), (b, q) = engine.infer_argmax(x), fast(x)
+    assert asked == [{DIMS[0]: 3, DIMS[3]: 1120}]
+    assert a.shape == b.shape == q.shape
+
+    def chars(row):
+        at = [i for i in range(len(row)) if row[i] and (i == 0 or row[i] != row[i - 1])]
+        return row[at].tolist(), np.array(at)
+
+    for whole, parts in zip(a, b):
+        (t, at), (u, au) = chars(whole), chars(parts)
+        assert t == u and abs(at - au).max() <= 1  # 字一样，位置最多差一格
+
+
+def test_pieces_are_joined_where_both_agree():
+    left, right = np.array([1, 0, 2, 0, 3, 0, 9]), np.array([8, 0, 3, 0, 4, 0, 5])  # 重叠 5 格，两头各有半个认错的字
+    idx, score = ocr_fast.join((left, left / 10), (right, right / 10), 5)
+    assert idx.tolist() == [1, 0, 2, 0, 3, 0, 4, 0, 5] and (score == idx / 10).all()
+    idx, _ = ocr_fast.join((left, left), (right + 20, right), 5)  # 一处都不一样：从正中间接
+    assert len(idx) == 9
 
 
 def test_only_the_direction_model_stays_on_the_cpu(monkeypatch):

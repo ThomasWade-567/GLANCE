@@ -1,0 +1,14 @@
+# 安装包里带的库 = 根目录的 requirements.txt，只是 onnxruntime 换成显卡版（没有能用的显卡时它自己改用处理器），再加微软的 C++ 运行库。
+# 改了 requirements.txt 以后，两边要一起改，然后重新生成 requirements.lock（命令见 README.zh-CN.md）。
+mss>=9.0
+numpy>=1.26
+rapidocr>=3.0
+onnxruntime-directml==1.24.4
+opencv-python>=4.8
+tokenizers>=0.20,<1
+dxcam>=0.3
+windows-capture>=2.0
+uiautomation>=2.0.20,<3
+pywebview>=6.2,<7
+pystray>=0.19.5,<0.20
+msvc-runtime

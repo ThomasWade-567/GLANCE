@@ -3,7 +3,7 @@
 单独的数字平时不报（figures.py）：多半是图标读错的，也可能是没写说明的验证码。这里不报某一个数，只报「同一个地方的数一直往一个方向走」，
 读错的数字很难连着几次都往一个方向走。不分软件：车速、血量、下载进度都是同一套规则。进度条见 bars.py，判断升降用的是同一个 Series。
 
-怎么做：刚出现的数先盯 NEW_S 秒，变过的一直盯到停下来，每隔 SAMPLE_S 秒从最新一帧裁出那一小块只认字（几毫秒），记下时刻和数值。
+怎么做：刚出现的数先盯 NEW_S 秒，变过的一直盯到停下来；停着不动的只比像素，一变就马上接着盯。盯着的每隔 SAMPLE_S 秒从最新一帧裁出那一小块只认字（几毫秒），记下时刻和数值。
 宁可少报：
 - 突然跳得很远的数要再读到一次才信，一直乱跳的不报；少了或多了几位（120 → 12）多半是读漏了，要在新的位数上继续变才信；
 - 升、降：连着变了 STEPS 次以上，一共变了 MIN_SHARE 以上；掉得很快：FAST_S 秒内少了 FAST_SHARE 以上；
@@ -19,6 +19,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 from .figures import CALCULATORS, _DATE, _LONG_NUMBER, _TIME
@@ -55,6 +56,14 @@ KEEP_NOISY = 50
 SAME_PLACE = 0.4
 GONE_S = 2.0  # 一个数这么久没读到，那里又读到了别的字，才算换掉了
 NOISY_S = 60.0
+STILL_PIXELS_S = 2.0  # 一个像素这么久没变过，再变才算「动了」：背景一直在动的地方，不能因此一直读
+STILL_LEAST = 0.05  # 停着的像素至少占这么多：再少的多半是背景碰巧没动
+MOVED_SHARE = 0.05  # 停着的像素里这么多动了，才接着盯
+CHECK_S = 2.0  # 接着盯这么久，数没变就不盯了
+CALM_S = 10.0  # 白盯了一次，这么久以内不再因为像素变了去读：整个画面都在动时，会一直读个不停
+BLANK = 2  # 单独重读时连着这么多次没有数字、又过了 BLANK_S 秒，再出现的数差得远就当成另一个数
+BLANK_S = 1.0
+MOVED = 40  # 有像素差这么多才算变了
 FORGET_S = 20.0  # 这么久没变过，就不再盯着读
 NEW_S = 5.0  # 刚出现的数先盯这么久：等下一次整屏识别才发现它在变，车都加完速了
 MISSES = 8  # 连着这么多次没读到数字，就不再盯着读
@@ -300,6 +309,10 @@ class _Place:
     changed: float | None = None  # 最近一次变的时刻；None = 还没变过
     poked: float | None = None  # 那一小块画面最近一次变的时刻：读不到数字也要去看一眼；None = 不盯
     pixels: np.ndarray | None = None
+    look: np.ndarray | None = None  # 那一小块画面，每个像素停着时的样子
+    since: np.ndarray | None = None  # 每个像素从什么时刻起是这个样子
+    checked: float = 0.0  # 最近一次比像素的时刻
+    woken: float = -1e9  # 最近一次因为像素变了接着盯的时刻
     tried: float = -1e9
     misses: int = 0
 
@@ -397,11 +410,38 @@ class Trends:
     def _feed(p: _Place, values: list[float], ts: float) -> None:
         if ts < p.seen:  # 整屏识别慢，等它读完，这里已经单独读到更新的了
             return
+        if p.misses >= BLANK and ts - p.seen >= BLANK_S and any(not _near(a, b) for a, b in zip(p.values, values)):
+            p.series = [Series(strict=s.strict) for s in p.series]
         p.seen, p.misses = ts, 0
         if values != p.values:
             p.values, p.changed, p.poked = values, ts, ts
         for s, v in zip(p.series, values):
             s.add(ts, v)
+
+    def watch(self, crop, ts: float) -> None:
+        """停着的数，画面一变就马上接着盯：等整屏识别读到时，掉得快的早就掉完了。crop(框) = 那里现在的像素，不认字，很快。
+        背景在动时，只看一直没动的那些像素（字的笔画）。"""
+        with self._lock:
+            for p in self._places:
+                now = crop(p.box)
+                if not now.size:
+                    continue
+                if p.look is None or p.look.shape != now.shape:
+                    p.look, p.since, p.checked = now.copy(), np.full(now.shape[:2], ts), ts
+                    continue
+                x, y, z = cv2.split(cv2.absdiff(p.look, now))
+                moved = cv2.max(cv2.max(x, y), z) > MOVED
+                if moved.any():
+                    still = p.checked - p.since >= STILL_PIXELS_S
+                    fresh = p.changed is not None and ts - p.changed < CALM_S
+                    if still.mean() >= STILL_LEAST and (moved & still).sum() > max(MOVED_SHARE * still.sum(), 4) and (fresh or ts - p.woken >= CALM_S):
+                        for s, v in zip(p.series, p.values):  # 到刚才为止都还是原来的数
+                            if s.value == v:
+                                s.add(p.checked, v)
+                        p.woken, p.misses, p.pixels = ts, 0, None
+                        p.poked = max(p.poked or 0.0, ts - FORGET_S + CHECK_S)
+                    p.look[moved], p.since[moved] = now[moved], ts
+                p.checked = ts
 
     def due(self, now: float, ts: float) -> list[tuple[_Place, tuple]]:
         """这一轮要重读的几处：[(地方, 重读的框)]。读完交给 took 和 read。"""
@@ -518,6 +558,12 @@ def _label(e, events: list) -> str:
 
 def sentence(e: dict, where: str, language=tr) -> str:
     """一条 trend 事件写成一句短话。where：位置的叫法；language：换成别的就能固定用英文。"""
+    if e["what"] == "color":
+        from .colors import words
+
+        near = language("（旁边写着「{l}」）", " (next to \"{l}\")", l=e["label"]) if e.get("label") else ""
+        return language("{where}的一小块{near}变了颜色：{a} → {b}", "A spot at the {where}{near} changed color: {a} → {b}",
+                        where=where, near=near, a=words(e["from_color"], language), b=words(e["to_color"], language))
     verb = {RISE: language("在升", "is rising"), FALL: language("在降", "is falling"), DROP: language("掉得很快", "is dropping fast")}[e["change"]]
     bar = e["what"] == "bar"
     name = language("进度条", "bar") if bar else language("数字", "number")

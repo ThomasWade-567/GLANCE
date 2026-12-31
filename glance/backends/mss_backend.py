@@ -8,15 +8,25 @@ import numpy as np
 from . import Backend, Frame
 
 
+def in_order(sct) -> list[dict]:
+    """sct（mss 对象）看到的屏幕：[0] 是所有屏幕拼起来的大画面，[1] 是主屏幕，[2] 起是别的。
+
+    mss 照 Windows 列出来的顺序给，主屏幕不一定排第一。Windows 里主屏幕的左上角总是 (0, 0)，靠这个认。
+    """
+    whole, *each = sct.monitors
+    return [whole, *sorted(each, key=lambda m: (m["left"], m["top"]) != (0, 0))]
+
+
 def monitors(monitor: int = 0) -> tuple[dict, list[tuple[int, dict]]]:
     """(这次截的范围, [(屏幕编号, 位置和大小), ...])。坐标是物理像素。
 
-    mss 的 monitors[0] 是所有屏幕拼起来的大画面，[1] 是主屏幕，[2] 是第二块……
+    0 = 所有屏幕拼起来的大画面，1 = 主屏幕，2 = 第二块……
     （mss 会把程序设成「感知 DPI」，所以拿到的是真实像素，不受 Windows 缩放影响。）
     """
     with mss.mss() as sct:
-        mon = dict(sct.monitors[monitor])
-        screens = [(i, dict(m)) for i, m in enumerate(sct.monitors) if i > 0 and monitor in (0, i)]
+        found = in_order(sct)
+        mon = dict(found[monitor])
+        screens = [(i, dict(m)) for i, m in enumerate(found) if i > 0 and monitor in (0, i)]
     return mon, screens
 
 

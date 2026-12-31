@@ -38,7 +38,7 @@ glance = "glance.__main__:main"
 packages = ["glance", "glance.backends"]
 
 [tool.setuptools.package-data]
-glance = ["gui.html"]
+glance = ["gui.html", "data/*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "glance.__version__" }

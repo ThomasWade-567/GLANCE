@@ -148,6 +148,7 @@ def pick(current: Selection | None) -> Selection | None:
     import mss
 
     from . import selection
+    from .backends.mss_backend import in_order
     from .windows import grab_window, list_windows
 
     current = current or Selection()
@@ -215,7 +216,7 @@ def pick(current: Selection | None) -> Selection | None:
         hide = Selection(DENY, sorted(choice.hide))
         out = []
         with mss.mss() as sct:
-            mons = list(enumerate(sct.monitors))
+            mons = list(enumerate(in_order(sct)))
             if len(mons) == 2:  # 只有一块显示器：「全部」和「显示器 1」一样，只留一个
                 mons = mons[1:]
             for i, mon in mons:

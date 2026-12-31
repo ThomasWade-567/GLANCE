@@ -343,7 +343,47 @@ def test_engine_start_pause_restart():
     e.close()
 
 
-def test_engine_reports_a_crash():
+def test_engine_says_why_it_waits_for_a_monitor():
+    begin = 'send({"type": "lifecycle", "state": "start", "ts": 1})'
+    wait = 'send({"type": "lifecycle", "state": "waiting", "detail": "显示器 2 没有接上", "ts": 1})'
+    e = engine(CHILD.replace(begin, wait + "\ntime.sleep(0.5)\n" + begin))
+    seen = []
+    e.on_change = lambda: seen.append((e.status, e.waiting))
+    e.start()
+    assert until(lambda: e.status == gui.ON)
+    assert seen == [(gui.STARTING, ""), (gui.STARTING, "显示器 2 没有接上"), (gui.ON, "")]
+    e.stop()
+    assert until(lambda: e.status == gui.OFF)
+    e.close()
+
+    e = engine(CHILD.replace(begin, wait + "\ngone.wait(20)\nsys.exit()"))  # 等的时候也能暂停
+    e.start()
+    assert until(lambda: e.waiting)
+    e.stop()
+    assert until(lambda: e.status == gui.OFF) and e.waiting == ""
+    e.close()
+
+
+def test_monitor_goes_away_and_comes_back(monkeypatch, tmp_path):
+    monkeypatch.setattr(gui, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(gui, "RETRY_WAITS", (0.1,))
+    begin = 'send({"type": "lifecycle", "state": "start", "ts": 1})'
+    f = str(tmp_path / "second")
+    first = (f"import os\nif not os.path.exists({f!r}):\n    open({f!r}, 'w').close()\n    {begin}\n    time.sleep(0.5)\n    print('monitors changed', flush=True)\n    os._exit(75)\n"
+             'send({"type": "lifecycle", "state": "waiting", "detail": "no monitor 2", "ts": 1})\ntime.sleep(0.5)\n' + begin)
+    e = engine(CHILD.replace(begin, first))
+    seen = []
+    e.on_change = lambda: seen.append((e.status, e.waiting))
+    e.start()
+    assert until(lambda: (gui.STARTING, "no monitor 2") in seen and e.status == gui.ON)
+    assert gui.ERROR not in [s for s, _ in seen] and e.waiting == ""
+    e.stop()
+    assert until(lambda: e.status == gui.OFF)
+    e.close()
+
+
+def test_engine_reports_a_crash(monkeypatch, tmp_path):
+    monkeypatch.setattr(gui, "LOG_DIR", tmp_path)
     e = engine("print('loading'); raise SystemExit('no screen')")
     e.start()
     assert until(lambda: e.status == gui.ERROR)

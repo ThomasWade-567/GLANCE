@@ -123,16 +123,17 @@ def test_clear_removes_logs_and_memory_and_says_what_is_left(tmp_path):
     logs = tmp_path / "logs"
     logs.mkdir()
     for name in ("glance-20261201-090000.log", "perf-20261201-090000.jsonl", "events.jsonl", "memory.db", "memory.db-journal",
-                 "memory.db-wal.deleting", "model-usage.jsonl", "old-name.log"):
+                 "memory.db-wal.deleting", "watches.json", "model-usage.jsonl", "old-name.log"):
         put(logs, name)
     out = put(tmp_path, "elsewhere.jsonl")
     config = {"plugins": [{"name": "builtin:logfile", "options": {"path": p}} for p in ("events.jsonl", str(out), "model-usage.jsonl", "none.log")]}
     seen = logstore.survey(config, logs)
     assert (seen["logs"], seen["log_bytes"], seen["memory"], seen["memory_bytes"]) == (3, 30, True, 30)
+    assert seen["watches"]
     assert seen["others"] == ["old-name.log"] and seen["outside"] == [str(out)]
-    assert logstore.clear(config, logs) == {"logs": 3, "memory": True, "failed": []}
+    assert logstore.clear(config, logs) == {"logs": 3, "memory": True, "watches": True, "failed": []}
     assert names(logs) == ["model-usage.jsonl", "old-name.log"] and out.exists()
-    assert logstore.clear({}, tmp_path / "nothing here") == {"logs": 0, "memory": False, "failed": []}
+    assert logstore.clear({}, tmp_path / "nothing here") == {"logs": 0, "memory": False, "watches": False, "failed": []}
 
 
 def test_a_file_in_use_is_left_alone_and_reported(tmp_path, monkeypatch):
@@ -146,7 +147,7 @@ def test_a_file_in_use_is_left_alone_and_reported(tmp_path, monkeypatch):
         real(a, b)
 
     monkeypatch.setattr(os, "replace", busy)
-    assert logstore.clear({}, tmp_path) == {"logs": 1, "memory": False, "failed": ["memory.db"]}
+    assert logstore.clear({}, tmp_path) == {"logs": 1, "memory": False, "watches": False, "failed": ["memory.db"]}
     assert (tmp_path / "memory.db").read_bytes() == b"x" * 10
 
 
@@ -197,7 +198,7 @@ def test_clear_while_watching(tmp_path, monkeypatch):
         first = e._proc.pid
         e.command = [*e.command[:-1], "newthing"]
         out = api.clear_records()
-        assert out["cleared"] == {"logs": 1, "memory": True, "failed": []}
+        assert out["cleared"] == {"logs": 1, "memory": True, "watches": False, "failed": []}
         assert until(lambda: e.status == gui.ON and e.recent.lines) and e._proc.pid != first  # 又接着看了
         assert "madeupsecret" not in str(e.recent.lines)
         e.stop()

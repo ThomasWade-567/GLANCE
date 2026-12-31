@@ -75,6 +75,7 @@ section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
 .dot.on{background:var(--acc)}
 #meters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px}
 .now{border-top:1px solid var(--line);padding-top:16px;display:flex;align-items:center;gap:16px}
+.code{display:block;width:100%;resize:none;background:var(--bg);color:inherit;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:13px/1.5 Consolas,monospace;user-select:text}
 .note{background:var(--soft);border-radius:10px;padding:12px 16px}
 </style>
 </head>
@@ -94,6 +95,7 @@ section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
     <div class="grow"><h1 id="title"></h1><p class="mut" id="sub"></p></div>
     <button class="main" id="toggle"></button>
   </div>
+  <p class="note" id="download" role="status" hidden></p>
   <div class="box" id="auto"></div>
   <div class="box"><h2 id="load"></h2><div id="meters"></div></div>
   <div class="box" style="gap:10px"><h2 id="recentTitle"></h2><div id="recent" style="display:flex;flex-direction:column;gap:10px"></div></div>
@@ -109,6 +111,12 @@ section{display:flex;flex-direction:column;gap:18px;max-width:1100px}
   <h1 id="featTitle"></h1>
   <div id="feats" style="display:flex;flex-direction:column;gap:18px"></div>
   <p class="mut small" id="featNote"></p>
+</section>
+<section id="ai" hidden>
+  <h1 id="aiTitle"></h1>
+  <p class="mut" id="aiHint"></p>
+  <p class="note" id="aiError" role="alert" hidden></p>
+  <div id="aiGroups" style="display:flex;flex-direction:column;gap:18px"></div>
 </section>
 <section id="tags" hidden>
   <h1 id="tagsTitle"></h1>
@@ -168,14 +176,14 @@ function scope() {
 }
 
 function renderHome() {
-  const st = S.status, live = st === "on" || st === "starting";
-  $("eye").innerHTML = EYES[st];
+  const st = S.status, live = st === "on" || st === "starting", wait = st === "starting" && S.waiting;
+  $("eye").innerHTML = EYES[wait ? "off" : st];
   $("eye").setAttribute("stroke", { on: "var(--acc)", starting: "var(--off)", error: "var(--bad)" }[st] || "var(--off)");
-  $("title").textContent = { on: t("正在观察", "Watching"), starting: t("正在启动…", "Starting..."), stopping: t("正在停止…", "Stopping..."), off: t("已暂停", "Paused"), error: t("运行出错", "Something went wrong") }[st];
-  $("sub").textContent = st === "error" ? S.error : live ? scope() : st === "off" ? t("当前不读取屏幕，也不保存记录。", "Nothing is watched or recorded.") : "";
+  $("title").textContent = wait ? t("正在等显示器接回来", "Waiting for the monitor") : { on: t("正在观察", "Watching"), starting: S.error ? t("刚才出错了，正在自动恢复…", "Something went wrong, recovering...") : t("正在启动…", "Starting..."), stopping: t("正在停止…", "Stopping..."), off: t("已暂停", "Paused"), error: t("运行出错", "Something went wrong") }[st];
+  $("sub").textContent = wait || (st === "error" ? S.error : live ? scope() : st === "off" ? t("当前不读取屏幕，也不保存记录。", "Nothing is watched or recorded.") : "");
   $("toggle").textContent = live ? t("暂停", "Pause") : t("开始", "Start");
   const u = S.usage;
-  $("load").textContent = t("资源占用：", "Resource usage: ") + (live ? (u ? u.word : t("正在检测…", "measuring...")) : t("无", "none"));
+  $("load").textContent = t("资源占用：", "Resource usage: ") + (live && !wait ? (u ? u.word : t("正在检测…", "measuring...")) : t("无", "none"));
   const rows = [[t("处理器", "CPU"), u && u.cpu, "%"], [t("显卡", "GPU"), u && u.gpu, "%"], [t("内存", "Memory"), u && u.mem_mb, "GB"]];
   $("meters").replaceChildren(...rows.map(([name, v, unit]) => {
     const box = el("div"), head = el("div", "small num"), bar = el("div", "bar"), fill = el("div"), known = v !== null && v !== undefined;
@@ -186,6 +194,7 @@ function renderHome() {
     box.append(head, bar);
     return box;
   }));
+  renderDownload();
   renderAuto(live);
   $("recentTitle").textContent = t("最近识别", "Seen recently");
   $("recent").replaceChildren(...(S.recent.length ? S.recent.map((r) => {
@@ -204,7 +213,7 @@ function renderWatch() {
   $("watchHint").textContent = allow ? t("点击选择允许 Glance 观察的软件，其他软件的内容不会被读取。", "Click the apps Glance may see. It sees nothing else.")
     : t("点击软件可屏蔽，再次点击取消。已屏蔽软件的内容不会被读取。", "Click to hide an app, click again to show it. Hidden apps are black to Glance.");
   renderRefresh();
-  $("monitors").hidden = allow || monitors < 2;
+  $("monitors").hidden = S.monitor <= monitors && (allow || monitors < 2);  // 选好的那块没接上时要能改选
   segment($("monitors"), Array.from({ length: monitors + 1 }, (_, i) => [i ? t(`显示器 ${i}`, `Monitor ${i}`) : t("全部显示器", "All monitors"), S.monitor === i, () => call("set_monitor", i)]));
 }
 function renderCards() {
@@ -262,6 +271,41 @@ function toggle(on, label, act) {
   b.addEventListener("click", act);
   return b;
 }
+function downloadText() {
+  const d = S.download;
+  return !d ? "" : d.state === "failed" ? t(`物体识别的模型没有下载完：${d.error}。已经下好的部分会保留，文字识别不受影响。`, `The object models did not finish downloading: ${d.error}. What was downloaded is kept, and reading text still works.`)
+    : t(`正在下载物体识别的模型：${d.done_mb} / ${d.total_mb} MB。下载期间文字识别照常工作。`, `Downloading the object models: ${d.done_mb} of ${d.total_mb} MB. Reading text works meanwhile.`);
+}
+function renderDownload() {
+  const box = $("download"), failed = S.download && S.download.state === "failed", text = downloadText();
+  if (box.dataset.text === text) return; // 每秒刷新一次，没变就不重画，按钮才点得到
+  box.dataset.text = text;
+  box.hidden = !text;
+  box.replaceChildren(el("span", "", text));
+  if (failed) { const b = plain(t("重试", "Try again"), () => call("retry_download")); b.style.marginLeft = "12px"; box.append(b); }
+}
+const mbText = (mb) => mb >= 1000 ? (mb / 1000).toFixed(1) + " GB" : mb + " MB";
+async function turnOn(id) { // 要下载模型的功能：先问清楚大小，点了「下载并开启」才开
+  asking = { feature: id };
+  render();
+  let need;
+  try { need = await api.download_size(id); } catch (e) { need = { mb: null }; }
+  if (!asking || asking.feature !== id) return; // 等的时候点了取消
+  if (need.mb === 0) { asking = null; return call("set_feature", id, true); }
+  asking = { feature: id, need };
+  render();
+}
+function featureAsk(id) {
+  if (!asking || asking.feature !== id) return [];
+  const need = asking.need, full = need && need.mb && need.free_mb !== null && need.free_mb < need.mb + 500;
+  if (!need) return [askBox([t("正在查看需要下载多少…", "Checking how much has to be downloaded...")], "", false)];
+  return [askBox([need.mb === null ? t("开启前可能要联网下载模型，没能算出有多大，最多约 3.7 GB。", "Turning this on may download models. The size could not be worked out; at most about 3.7 GB.")
+    : t(`开启前要联网下载约 ${mbText(need.mb)} 的模型，只下载一次，存在本机。按流量计费的网络请留意。`, `This downloads about ${mbText(need.mb)} of models, once, and keeps them on this PC. Mind metered connections.`),
+    need.small ? t("已按这台电脑的配置选用较小的模型，认得的种类会少一些。", "A smaller model was picked to suit this PC. It knows fewer kinds of things.") : "",
+    full ? t(`硬盘只剩 ${mbText(need.free_mb)}，放不下，请先腾出空间。`, `Only ${mbText(need.free_mb)} of disk space is left, which is not enough. Free some space first.`)
+      : ["on", "starting"].includes(S.status) ? t("下载在后台进行，进度显示在首页。", "It runs in the background, with progress on the Home page.")
+      : t("Glance 现在已暂停，下次开始观察时下载，进度显示在首页。", "Glance is paused; the download begins the next time it starts, with progress on the Home page.")], full ? "" : t("下载并开启", "Download and turn on"), false)];
+}
 function renderAuto(live) {
   const title = t("AI 自动", "AI Auto"), access = !!S.features.mcp, ai = live && S.auto && access && S.ai.length > 0;
   const say = !S.auto ? t("已关闭，按「高级设置」中的选择运行。", "Off. Glance runs with what you chose under Advanced.")
@@ -277,12 +321,17 @@ function renderAuto(live) {
   const names = NAMES(), on = ai ? S.ai_on : ["uia", "objects", "motion"].filter((k) => S.features[k]);
   chips.append(...["text", ...on].map((k) => el("span", "", names[k])));
   now.append(el("span", "mut small", ai ? t("AI 当前开启", "On now, by the AI") : live ? t("当前开启", "On now") : t("已选功能", "Chosen")), chips);
-  if (!ai) now.append(plain(t("高级设置", "Advanced"), () => go("feat")));
+  if (!ai) now.append(...(live && S.auto ? [plain(t("连接 AI", "Connect an AI"), () => go("ai"))] : []), plain(t("高级设置", "Advanced"), () => go("feat")));
   $("auto").replaceChildren(head, now);
 }
 function renderFeats() {
   $("featTitle").textContent = t("高级设置", "Advanced");
-  const names = NAMES(), sw = (id, name) => toggle(!!S.features[id], name, () => call("set_feature", id, !S.features[id]));
+  const names = NAMES(), sw = (id, name) => toggle(!!S.features[id], name, () => {
+    if (asking && asking.busy) return;
+    asking = null;
+    if (!S.features[id] && ["objects", "second_look"].includes(id)) turnOn(id);
+    else call("set_feature", id, !S.features[id]);
+  });
   const feature = (id, name, desc) => [name, desc, sw(id, name)];
   const power = el("div", "seg"), n = S.apps.length;
   segment(power, [[t("日常档", "Everyday"), !S.full, () => call("set_full", false)], [t("满载档", "Full power"), S.full, () => call("set_full", true)]]);
@@ -290,8 +339,10 @@ function renderFeats() {
     [t("识别功能", "Recognition"), t("「AI 自动」关闭或未连接 AI 时，按以下选择运行。AI 不会改动这里的选择。", "Used when AI Auto is off or no AI is connected. The AI never changes what you choose here."), [
       [names.text, t("识别屏幕上的中文和英文。基础功能，不能单独关闭。", "Chinese and English. The core of Glance, always on."), el("span", "mut small", t("始终开启", "Always on"))],
       feature("uia", names.uia, t("直接读取软件界面中的文字和开关状态，比图像识别更准确。资源占用低。", "More exact than reading the picture, and knows if a switch is on or off. Low usage.")),
-      feature("objects", names.objects, t("识别画面中的车辆、杯子、键盘等常见物体，结果会标注为推测。资源占用较高，首次开启需联网下载模型。", "Cars, cups, keyboards and other everyday things, marked as a guess. Higher usage; downloads a model the first time.")),
-      feature("second_look", t("物体复核", "Double-check objects"), t("物体识别认出新东西时，由本机的小模型再确认一次，减少认错。需要 NVIDIA 显卡并安装 Ollama，首次开启需联网下载模型。显存充足时才加载，显存紧张时自动退出。需同时开启「物体识别」。", "A small model on this PC checks each newly recognized object, for fewer wrong names. Needs an NVIDIA graphics card and Ollama; downloads a model the first time. Loads only when there is enough graphics memory and steps aside when it runs low. Needs \"Recognize objects\" on.")),
+      feature("objects", names.objects, t("识别画面中的车辆、杯子、键盘等常见物体，结果会标注为推测。资源占用较高，首次开启需联网下载模型，会先告诉您大小。", "Cars, cups, keyboards and other everyday things, marked as a guess. Higher usage; needs a one-time download, and shows the size first.")),
+      ...featureAsk("objects"),
+      feature("second_look", t("物体复核", "Double-check objects"), t("物体识别认出新东西时，由本机的小模型再确认一次，减少认错。需要 NVIDIA 显卡并安装 Ollama，首次开启需联网下载模型，会先告诉您大小。显存充足时才加载，显存紧张时自动退出。需同时开启「物体识别」。", "A small model on this PC checks each newly recognized object, for fewer wrong names. Needs an NVIDIA graphics card and Ollama; needs a one-time download, and shows the size first. Loads only when there is enough graphics memory and steps aside when it runs low. Needs \"Recognize objects\" on.")),
+      ...featureAsk("second_look"),
       feature("motion", names.motion, t("用于第一人称游戏，检测角色移动和视角转动。资源占用较高，日常使用建议关闭，滚动网页可能被误判为转动。", "For first-person games: knows if the view moves or turns. Higher usage; turn it off otherwise, scrolling a page looks like turning."))]],
     [t("性能", "Performance"), "", [
       [t("性能模式", "Performance mode"), t("日常档占用较低，适合长时间运行；满载档提高物体识别频率，适合电脑空闲时使用。", "Everyday stays out of the way and is fine to leave on. Full power looks for objects more often, for when the PC is free."), power]]],
@@ -310,7 +361,7 @@ function renderFeats() {
     const box = el("div", "box group");
     box.append(el("h2", "", title));
     if (note) box.append(el("p", "mut small", note));
-    box.append(...rows.map((r) => tagRow(...r)));
+    box.append(...rows.map((r) => r instanceof Node ? r : tagRow(...r)));
     return box;
   }));
   $("featNote").textContent = t("更改会自动保存。Glance 将重新启动几秒，然后按新设置运行。", "Saved right away. Glance pauses a few seconds, then goes on with the new settings.");
@@ -365,7 +416,7 @@ async function pickDays(days) {
 async function askClear() { // 点的时候再数一遍：上次数完以后又记了新的
   cleared = null;
   await loadStore();
-  if (store && !store.logs && !store.memory) cleared = { logs: 0, memory: false, failed: [] };
+  if (store && !store.logs && !store.memory && !store.watches) cleared = { logs: 0, memory: false, watches: false, failed: [] };
   else if (store) asking = { clear: true };
   render();
 }
@@ -373,6 +424,11 @@ async function confirmAsk() {
   const ask = asking;
   asking = { ...ask, busy: true };
   render();
+  if (ask.feature) {
+    await call("set_feature", ask.feature, true);
+    asking = null;
+    return render();
+  }
   if (ask.clear) {
     try {
       const out = await api.clear_records();
@@ -387,25 +443,29 @@ async function confirmAsk() {
   asking = null;
   loadStore();
 }
-function askBox(lines, yes) {
+function askBox(lines, yes, bad = true) { // yes：空的就只有「取消」；bad：做了不能恢复，用红字
   const box = el("div", "note"), row = el("div", "set"), busy = !!asking.busy;
   box.setAttribute("role", "alertdialog");
-  box.setAttribute("aria-label", yes);
+  box.setAttribute("aria-label", yes || lines[0]);
   box.style.cssText = "margin:0 0 16px;display:flex;flex-direction:column;gap:8px";
-  row.append(plain(t("取消", "Cancel"), () => { asking = null; render(); }, busy), plain(busy ? t("正在删除…", "Deleting...") : yes, confirmAsk, busy));
-  row.lastChild.style.cssText = "color:var(--bad);border-color:var(--bad);font-weight:600";
+  row.append(plain(t("取消", "Cancel"), () => { asking = null; render(); }, busy));
+  if (yes) {
+    row.append(plain(busy ? (bad ? t("正在删除…", "Deleting...") : t("正在开启…", "Turning on...")) : yes, confirmAsk, busy));
+    row.lastChild.style.cssText = (bad ? "color:var(--bad);border-color:var(--bad);" : "") + "font-weight:600";
+  }
   box.append(...lines.filter(Boolean).map((x) => el("p", "small", x)), row);
   return box;
 }
 function storeRows() {
   const days = S.settings.log_days, cap = store ? store.max_mb : 1000, names = (list) => list.slice(0, 5).join(t("、", ", ")) + (list.length > 5 ? t(` 等 ${list.length} 个`, ` and ${list.length - 5} more`) : "");
   const some = !store ? [] : [store.logs ? t(`日志 ${store.logs} 个，${size(store.log_bytes)}`, `${store.logs} log file(s), ${size(store.log_bytes)}`) : "",
-    store.memory ? t(`长期记忆 ${size(store.memory_bytes)}`, `long-term memory ${size(store.memory_bytes)}`) : ""].filter(Boolean);
-  const have = some.join(t("；", "; ")) || (store ? t("没有日志，也没有长期记忆", "no logs and no long-term memory") : "");
+    store.memory ? t(`长期记忆 ${size(store.memory_bytes)}`, `long-term memory ${size(store.memory_bytes)}`) : "",
+    store.watches ? t("AI 正在盯和盯过的事", "what the AI is or was watching for") : ""].filter(Boolean);
+  const have = some.join(t("；", "; ")) || (store ? t("没有存下的记录", "nothing saved") : "");
   const keep = tagRow(t("日志保留时间", "Keep logs for"), (days ? t(`超过 ${days} 天的日志自动删除；总共超过 ${cap} MB 时，从最旧的删起。`, `Logs older than ${days} days are deleted; above ${cap} MB in total the oldest go first.`)
     : t("日志一直保留，会越积越多。", "Logs are kept forever and keep growing.")) + t("长期记忆不受这里影响，它有自己的期限。", " Long-term memory has its own limit."),
     choice("log_days", [[7, t("7 天", "7 days")], [30, t("30 天", "30 days")], [90, t("90 天", "90 days")], [0, t("一直保留", "Forever")]], pickDays));
-  const wipe = tagRow(t("清空记录", "Clear everything saved"), (have ? t("现在有：", "Now: ") + have + t("。", ". ") : "") + t("删除本机的全部日志和长期记忆。", "Deletes all logs and long-term memory on this PC."),
+  const wipe = tagRow(t("清空记录", "Clear everything saved"), (have ? t("现在有：", "Now: ") + have + t("。", ". ") : "") + t("删除本机的全部日志和长期记忆，AI 正在盯着的事也会取消。", "Deletes all logs and long-term memory on this PC, and cancels what the AI is watching for."),
     plain(t("清空…", "Clear..."), askClear, !!asking));
   const out = [keep];
   if (asking && asking.days) out.push(askBox([asking.old ? t(`改成 ${asking.days} 天会删除 ${asking.old.old} 个旧日志，共 ${size(asking.old.old_bytes)}，不能恢复。`, `Keeping ${asking.days} days deletes ${asking.old.old} old log file(s), ${size(asking.old.old_bytes)}. This can't be undone.`)
@@ -420,7 +480,7 @@ function storeRows() {
     ["on", "starting"].includes(S.status) ? t("Glance 会停几秒，清空后继续观察，并从头开始记录。", "Glance stops for a few seconds, then goes on watching and starts recording afresh.") : ""], t("全部删除", "Delete all")));
   if (cleared) {
     const p = el("p", "note small", cleared.failed.length ? t("有文件没删掉，可能正被别的程序打开，关掉后再清空一次：", "Some files could not be deleted, perhaps another program has them open. Close it and clear again: ") + names(cleared.failed)
-      : !cleared.logs && !cleared.memory ? t("没有可清空的记录。", "Nothing to clear.") : t("已清空，删除了", "Cleared: ") + [cleared.logs ? t(` ${cleared.logs} 个日志`, `${cleared.logs} log file(s)`) : "", cleared.memory ? t("长期记忆", "long-term memory") : ""].filter(Boolean).join(t("和", " and ")) + t("。", "."));
+      : !cleared.logs && !cleared.memory && !cleared.watches ? t("没有可清空的记录。", "Nothing to clear.") : t("已清空，删除了", "Cleared: ") + [cleared.logs ? t(` ${cleared.logs} 个日志`, `${cleared.logs} log file(s)`) : "", cleared.memory ? t("长期记忆", "long-term memory") : "", cleared.watches ? t("盯着的事", "watches") : ""].filter(Boolean).join(t("和", " and ")) + t("。", "."));
     p.setAttribute("role", "status");
     p.style.marginBottom = "16px";
     out.push(p);
@@ -552,6 +612,64 @@ function renderTags() {
     })));
 }
 
+let C = null, copied = "", aiBusy = false; // C：连接 AI 页的内容；copied：刚复制了哪一段
+async function aiCall(name, ...args) {
+  aiBusy = true;
+  render();
+  $("aiError").hidden = true;
+  try {
+    C = await api[name](...args);
+  } catch (e) {
+    $("aiError").textContent = t("操作未完成：", "Not done: ") + (e.message || e);
+    $("aiError").hidden = false;
+  }
+  aiBusy = false;
+  render();
+}
+function codeBox(title, ...parts) { // parts：[编号, 名称, 说明, 要复制的内容]
+  const box = el("div", "box group");
+  box.append(el("h2", "", title));
+  for (const [id, name, desc, text] of parts) {
+    const code = el("textarea", "code", text);
+    code.readOnly = true;
+    code.rows = Math.min(id === "claude" ? 2 : text.split("\n").length, 14);
+    code.setAttribute("aria-label", name);
+    code.style.margin = "2px 0 16px";
+    box.append(tagRow(name, desc, plain(copied === id ? t("已复制", "Copied") : t("复制", "Copy"), () => {
+      code.select();
+      if (document.execCommand("copy")) copied = id; // 复制不了时文字也已经选中，按 Ctrl+C 即可
+      render();
+    })), code);
+  }
+  return box;
+}
+function appBox(id, title, about, app) { // 能一键连接的助手；app：它的程序名
+  const box = el("div", "box group"), a = C.apps[id], st = a.state;
+  const set = (on) => plain(on ? (st === "other" ? t("重新连接", "Connect again") : t("连接", "Connect")) : t("断开", "Disconnect"), () => aiCall("connect_app", id, on), aiBusy);
+  const say = a.error || (st === "ready" ? t(`已写入 ${app} 的设置。请完全退出并重新打开 ${app}，然后新建对话，输入「用 Glance 看看我现在屏幕上是什么」。如提示找不到 Glance，请等待几秒后重试。`, `Added to ${app}'s settings. Quit and reopen ${app}, start a new chat and ask "Use Glance: what is on my screen now?". If it can't find Glance yet, wait a few seconds and ask again.`)
+    : st === "other" ? t(`${app} 中的 Glance 设置已停用，或指向另一个位置的 Glance。`, `Glance is turned off in ${app}, or points to a Glance in another folder.`)
+    : (a.found ? "" : t(`未在本机找到 ${app} 的设置。请先安装并打开一次 ${app} 桌面版。`, `No ${app} settings found on this PC. Install the ${app} desktop app and open it once first. `)) + about);
+  box.append(el("h2", "", title), tagRow(a.error ? t("无法读取设置", "Can't read the settings") : { ready: t("已添加", "Added"), other: t("需要重新连接", "Needs connecting again"), none: t("未添加", "Not added") }[st], say,
+    ...(a.error ? [] : st === "ready" ? [set(false)] : st === "other" ? [set(false), set(true)] : [set(true)])));
+  return box;
+}
+function renderAi() {
+  $("aiTitle").textContent = t("连接 AI", "Connect an AI");
+  $("aiHint").textContent = t("连接后，AI 助手可以查询屏幕内容。AI 查询到的文字和图片会发送给该助手的服务商，例如 ChatGPT 对应 OpenAI，Gemini 对应 Google，Claude 对应 Anthropic。", "A connected assistant can ask what is on screen. The text and pictures it gets go to the company behind it: OpenAI for ChatGPT, Google for Gemini, Anthropic for Claude.");
+  const now = el("div", "box group"), on = !!S.features.mcp, live = S.status === "on" || S.status === "starting", names = S.ai.join(t("、", ", "));
+  now.append(el("h2", "", t("当前状态", "Now")),
+    tagRow(t("AI 访问", "Let the AI ask"), on ? t("已允许 AI 助手查询屏幕内容。", "Assistants may ask what is on screen.") : t("未开启。开启后，已连接的 AI 才能查询屏幕内容。", "Off. Connected assistants can't see anything until this is on."), toggle(on, t("AI 访问", "Let the AI ask"), () => call("set_feature", "mcp", !on))),
+    tagRow(t("已连接的 AI", "Connected now"), !live ? t("Glance 已暂停，AI 无法查询。", "Glance is paused, so an AI can't ask anything.") : !on ? t("需先开启「AI 访问」。", "Turn on \"Let the AI ask\" first.") : names || t("暂无。AI 助手打开并开始对话后会显示在这里。", "None. An assistant shows up here once it is open and you talk to it.")));
+  if (!C) return $("aiGroups").replaceChildren(now);
+  $("aiGroups").replaceChildren(now,
+    appBox("chatgpt", "ChatGPT", t("将 Glance 添加到 ChatGPT 桌面版和 Codex 的设置中，其他设置不受影响。网页版和手机版 ChatGPT 无法使用。", "Adds Glance to the settings of the ChatGPT desktop app and Codex; nothing else is changed. ChatGPT on the web or a phone can't use it."), "ChatGPT"),
+    appBox("antigravity", t("Gemini（Google Antigravity）", "Gemini (Google Antigravity)"), t("将 Glance 添加到 Google Antigravity 的设置中，其他设置不受影响。Antigravity 是 Google 使用 Gemini 模型的电脑版助手。Gemini 应用、网页版和手机版无法使用。", "Adds Glance to the settings of Google Antigravity, Google's assistant for PCs that runs Gemini models; nothing else is changed. The Gemini app, website and phone app can't use it."), "Antigravity"),
+    codeBox("Claude Code", ["claude", t("在命令行中运行", "Run this in a command line"), t("运行后重新打开 Claude Code。", "Then restart Claude Code."), C.claude]),
+    codeBox(t("其他 AI 助手和个人 Agent", "Other assistants and personal agents"),
+      ["handout", t("发送给 AI 的说明", "Instructions to send to the AI"), t("复制后直接发送给 AI，由它自行完成添加。适用于在本机运行、支持 MCP 的助手。", "Copy and send this to the AI, and it can add Glance by itself. For assistants that run on this PC and support MCP."), C.handout],
+      ["json", t("手动添加", "Add it by hand"), t("如助手有 MCP 设置页面，将以下内容添加到其中，然后重新打开该助手。", "If the assistant has a page for MCP settings, add this there and restart it."), C.json]));
+}
+
 function renderChoose() { // 只在还没选过时出现
   $("chooseTitle").textContent = t("选择读字模式", "Choose how text is read");
   $("chooseHint").textContent = t("选好之前，Glance 按隐私模式运行。", "Until you choose, Glance runs in privacy mode.");
@@ -574,12 +692,12 @@ function renderChoose() { // 只在还没选过时出现
 
 let shown = "";
 function render() {
-  const now = page === "tags" ? page + S.lang + S.settings?.theme : JSON.stringify([S, page, monitors, store, asking, cleared]);
+  const now = page === "tags" ? page + S.lang + S.settings?.theme : page === "ai" ? JSON.stringify([page, S.lang, S.settings, S.status, S.features, S.ai, C, copied, aiBusy]) : JSON.stringify([S, page, monitors, store, asking, cleared]);
   if (now === shown) return; // 没变就不动页面，免得正要点的按钮被换掉
   shown = now;
   document.documentElement.dataset.theme = S.settings ? S.settings.theme : "system";
   document.documentElement.lang = S.lang === "zh" ? "zh-CN" : "en";
-  const names = { home: t("首页", "Home"), watch: t("观察范围", "What to watch"), feat: t("高级设置", "Advanced"), tags: t("标签", "Labels"), settings: t("设置", "Settings") };
+  const names = { home: t("首页", "Home"), watch: t("观察范围", "What to watch"), ai: t("连接 AI", "Connect an AI"), feat: t("高级设置", "Advanced"), tags: t("标签", "Labels"), settings: t("设置", "Settings") };
   const ask = !!S.settings && !S.settings.text_mode;
   $("choose").hidden = !ask;
   $("nav").hidden = ask;
@@ -594,14 +712,17 @@ function render() {
     return b;
   }));
   for (const id of Object.keys(names)) $(id).hidden = id !== page;
-  ({ home: renderHome, watch: renderWatch, feat: renderFeats, tags: () => T && renderTags(), settings: renderSettings })[page]();
+  ({ home: renderHome, watch: renderWatch, ai: renderAi, feat: renderFeats, tags: () => T && renderTags(), settings: renderSettings })[page]();
 }
 function go(id) {
   page = id;
   asking = cleared = null;
+  copied = "";
+  $("aiError").hidden = true;
   render();
   document.querySelector("main").scrollTop = 0;
   if (id === "watch") refreshCards();
+  if (id === "ai") aiCall("connection");
   if (id === "tags") tagCall("tags");
   if (id === "settings") loadStore();
 }

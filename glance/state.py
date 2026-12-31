@@ -10,6 +10,7 @@
 没有的部分就不写。
 """
 
+from .repeats import once
 from .trend import english
 from .uia import SWITCH_ROLES
 
@@ -114,11 +115,9 @@ def state_line(ctx, focus: dict | None, label: dict | None) -> str:
 
     texts, seen = [], set()
     recent = sorted(ctx.recent("text", RECENT_S) + ctx.recent("uia", RECENT_S), key=lambda e: e.get("ts", 0))
-    for e in reversed(recent):  # 新的优先；只要前台程序的字，同样的字只写一次
-        if app and e.get("app") and e.get("app") != app:
-            continue
-        if e.get("role") in SWITCH_ROLES and e.get("state"):  # 开关已经写在 controls 里
-            continue
+    # 只要前台程序的字；开关已经写在 controls 里
+    recent = [e for e in recent if not (app and e.get("app") and e.get("app") != app) and not (e.get("role") in SWITCH_ROLES and e.get("state"))]
+    for e in reversed(once(recent, TEXT_CHARS, now=True)):  # 新的优先，同样的字只写一次
         t = _cut(e.get("text", ""))
         if t and t not in seen:
             seen.add(t)
@@ -157,6 +156,7 @@ class StateWatch:
 
     不用模型、不占显卡，只看已经有的 focus / label / motion 事件。为了不刷屏（每条推送都会让 AI 回一轮）：
     - 变化后要稳住 settle_s 秒才推（切换程序后 1~2 秒才出新标签，这样能合成一条）；
+    - 换了程序、但别的一直在变（游戏里走走停停）：最多等两倍 settle_s，先说换了程序，还没稳住的走动留到下一条；
     - 两次推送至少隔 min_gap_s 秒，中间的变化合在下一条里；
     - 变来变去又变回原样的，不推。
 
@@ -177,6 +177,7 @@ class StateWatch:
         self.now: dict = {"app": None, "title": None, "label": None, "label_app": None, "moving": None}
         self.sent: dict | None = None  # 上次推送时的状态；还没推过时是 None
         self.changed_at: float | None = None
+        self.app_at = float("-inf")  # 前台程序最近一次换是什么时候
         self.sent_at = float("-inf")
 
     def _view(self, s: dict) -> tuple:
@@ -204,8 +205,11 @@ class StateWatch:
             return
         else:
             return
-        if self._view(self.now) != before:
+        view = self._view(self.now)
+        if view != before:
             self.changed_at = ts
+        if view[0] != before[0]:
+            self.app_at = ts
 
     def _control(self, event: dict, ts: float) -> None:
         state, name = event.get("state"), event.get("name")
@@ -237,11 +241,16 @@ class StateWatch:
 
     def tick(self, now: float) -> str | None:
         """到了该推的时候返回一行文字，否则 None。"""
-        if self.changed_at is None or now - self.changed_at < self.settle_s or now - self.sent_at < self.min_gap_s:
+        if self.changed_at is None or now - self.sent_at < self.min_gap_s:
             return None
         cur = self._view(self.now)
         old = self.sent
-        self.changed_at = None
+        if now - self.changed_at >= self.settle_s:
+            self.changed_at = None
+        elif cur[0] != (old[0] if old else None) and now - self.app_at >= 2 * self.settle_s:
+            cur = (*cur[:3], old[3] if old else None)
+        else:
+            return None
         flips = self._flips_text()
         closed, self.closed = self.closed, []
         if cur[0] is None:  # 还不知道前台是什么

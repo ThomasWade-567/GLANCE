@@ -234,6 +234,45 @@ def test_unchanged_pixels_are_not_read_again():
     assert len(calls) == 1 and place.values == [28]
 
 
+def small_reads(value, seconds, back=lambda t: 0):
+    """整屏只在开头读到一次；之后只靠比像素和单独重读那一小块。返回报了什么、读了几次。"""
+    trends, out, reads = Trends(), [], []
+
+    def ocr(img):
+        reads.append(1)
+        return str(img[15, 30, 0]), 0.99
+
+    for i in range(int(seconds * 10)):
+        t = i / 10
+        screen = np.full((400, 400, 3), back(t), np.uint8)  # 一个数或一整幅图
+        screen[100:130, 100:160] = value(t)  # 数字写成一块灰色，灰度就是那个数
+        if i == 0:
+            trends.see([line(str(value(0)))], T0)
+        trends.watch(lambda b: screen[b[1]:b[3], b[0]:b[2]], T0 + t)
+        for place, _ in trends.due(t, T0 + t):
+            trends.read(place, screen[100:130, 100:160], T0 + t, ocr)
+        out += trends.found(T0 + t)
+    return out, len(reads)
+
+
+def test_a_number_that_stood_still_and_drops_within_two_seconds():
+    """停了很久、早就不盯着读了：画面一变马上接着读，不等整屏识别。"""
+    found, _ = small_reads(lambda t: round(np.interp(t, [15, 17], [200, 40])), 20)
+    assert [(f.move.change, f.move.start) for f in found] == [(DROP, 200)]
+    assert small_reads(lambda t: 200 if t < 15 else 40, 20)[0] == []  # 一下子换掉的，可能是另一个数
+
+
+def test_a_still_number_over_a_moving_background():
+    r = np.random.default_rng(0)
+    noise = [r.integers(0, 90, (400, 400, 3), np.uint8) for _ in range(7)]
+    found, _ = small_reads(lambda t: round(np.interp(t, [30, 32], [200, 100])), 35, lambda t: noise[int(t * 10) % 7])
+    assert [f.move.change for f in found] == [DROP]
+
+
+def test_a_still_number_costs_no_reading():
+    assert small_reads(lambda t: 200, 30)[1] <= 1
+
+
 def test_one_short_sentence():
     e = TrendEvent(what="number", change=DROP, start=100, end=28, seconds=1.5, label="HP", bbox=[0, 0, 10, 10], screen=1, region="bottom_left").to_dict()
     assert english(e) == 'The bottom-left number (next to "HP") is dropping fast: 100 → 28 in 1.5 s'
@@ -312,7 +351,22 @@ def test_pipeline_says_when_a_number_goes_up_and_survives_errors(capsys):
         pipe.check()
         return [e for e in got if e.type == "trend"]
 
+    assert make([Screen()], Selection(DENY, []), Reader, [].append, fake_win([EDITOR]), trends=True).colors is None  # 变色默认不看
     [e] = go(False)
     assert (e.what, e.change, e.app) == ("number", RISE, "notepad.exe") and e.end > e.start
     assert go(True) == []  # 出错了只停这一项，管线照常
     assert "division" in capsys.readouterr().out
+
+
+def test_a_new_number_in_an_empty_place_is_not_a_drop():
+    """分数涨到 200 停住、消失了一阵，那里又出现 100：是新的一次，不是掉了。"""
+    trends, out = Trends(), []
+    img = lambda t: np.full((30, 60, 3), int(t * 10) % 250, np.uint8)
+    trends.see([line("120")], T0)
+    for i in range(1, 60):
+        t = i / 4
+        text = str(min(120 + i * 10, 200)) if t < 5 else "" if t < 7.5 else "100"
+        for place, _ in trends.due(t, T0 + t):
+            trends.read(place, img(t), T0 + t, lambda _: (text, 0.99))
+        out += trends.found(T0 + t)
+    assert all(f.move.change == RISE for f in out)

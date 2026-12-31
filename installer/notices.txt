@@ -1,0 +1,12 @@
+GLANCE is distributed under the terms in LICENSE. The components below are NOT part of GLANCE: each stays under its own
+license, and the extra use restrictions in GLANCE's LICENSE do not apply to them. They are separate, unmodified files in the
+"python" folder and may be replaced with other versions.
+
+- pystray (LGPL-3.0) is plain Python source in python\Lib\site-packages\pystray.
+- opencv-python contains FFmpeg (LGPL-2.1) as a separate DLL; shapely contains GEOS (LGPL-2.1) as a separate DLL.
+- certifi and tqdm (MPL-2.0) are included as unmodified source.
+- DirectML.dll (in onnxruntime) and the Visual C++ runtime DLLs next to python.exe are redistributable Microsoft components
+  under Microsoft's license terms.
+- The PP-OCR text recognition models inside rapidocr are by PaddlePaddle (Apache-2.0).
+- Object and picture recognition models are not included. GLANCE downloads them from Hugging Face when such a feature is
+  first turned on.

@@ -23,7 +23,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, features, i18n, logstore, mask, picker, second_look, selection, tags, update
+from . import __version__, connect, features, i18n, logstore, mask, picker, second_look, selection, tags, update
 from .i18n import tr
 from .plugins import DEFAULT_PLUGINS
 from .selection import ALLOW, DENY, Selection
@@ -34,10 +34,13 @@ MARK = "\x1e"  # 标准输出里，事件那一行以它开头；别的行是普
 OTHER = "other_apps"  # 配置里多记一份：现在没在用的那个模式选了哪些软件，换模式时不会丢
 SETTLE_S = 1.2  # 改完设置等这么久没有再改，才重开
 STOP_S = 15.0  # 停的时候最多等这么久，再不停就强行关掉
+SILENT_S = 90.0  # 看屏幕的进程每 10 秒报一次占用，这么久没消息就是卡死了：关掉重开
+RETRY_WAITS = (2.0, 10.0, 30.0, 60.0, 300.0)  # 意外停下后等多久再开：第 1 次、第 2 次……之后一直是最后这个
+STEADY_S = 600.0  # 好好跑了这么久才又停下，就从第 1 次重新算
 RECENT = 5  # 首页显示几条「最近识别」
 UPDATE_EVERY = 24 * 3600.0  # 自动检查更新的间隔（秒）
 OWN = picker.OWN  # 界面自己的程序名（start.bat 用 pythonw.exe 打开它）
-FORWARD = {"lifecycle", "stats", "text", "uia", "focus", "object", "motion", "trend", "label", "scene", "model", "rule", "icon", "features"}
+FORWARD = {"lifecycle", "stats", "text", "uia", "focus", "object", "motion", "trend", "label", "scene", "model", "rule", "icon", "features", "download"}
 
 TRAY, QUIT = "tray", "quit"  # 点窗口的 × 时：收到托盘（默认）/ 完全退出。配置里写 "gui": {"on_close": "quit"}
 OFF, STARTING, ON, STOPPING, ERROR = "off", "starting", "on", "stopping", "error"
@@ -226,6 +229,8 @@ class Recent:
 
 def load_word(stats: dict) -> str:
     """占用用一个词说。按处理器和显卡里更忙的那个算。"""
+    if stats.get("slower"):
+        return tr("电脑正忙，Glance 已自动放慢", "the PC is busy, Glance slowed itself down")
     most = max(stats.get("cpu") or 0, stats.get("gpu") or 0)
     if most < 10:
         return tr("较低", "low")
@@ -233,6 +238,28 @@ def load_word(stats: dict) -> str:
 
 
 # ---- 启动、停止看屏幕的进程 ----
+
+def crash_note(lines: list[str]) -> None:
+    """记下看屏幕的进程意外停下的时间和它最后的几行提示，好知道跑几天的过程里出过什么事。"""
+    path = LOG_DIR / logstore.CRASHES
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        full = path.exists() and path.stat().st_size > 1 << 20
+        with open(path, "w" if full else "a", encoding="utf-8") as f:
+            f.write("\n".join([f"[{datetime.now():%Y-%m-%d %H:%M:%S}]", *lines, "", ""]))
+    except OSError:
+        pass
+
+
+def download_size(names: list[str]) -> dict:
+    """开这几个功能要先下载多少（见 objects.download_size）。在另一个进程里算：要试显卡，试过的显存在这个进程里就不还了。算不出来时 mb 是 None。"""
+    try:
+        done = subprocess.run([*child_command()[:3], "download-size", *names], capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+                              env={**os.environ, "PYTHONIOENCODING": "utf-8"}, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return json.loads(done.stdout.splitlines()[-1])
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return {"mb": None, "small": False, "free_mb": None}
+
 
 def child_command() -> list[str]:
     exe = Path(sys.executable)
@@ -248,13 +275,20 @@ class Engine:
         self.on_change = on_change
         self.settle_s = settle_s
         self.status = OFF
+        self.waiting = ""  # 选好的显示器没接上，正在等它：给人看的一句话
         self.error = ""
         self.stats: dict = {}
         self.ai: dict | None = None  # 最近一个 features 事件：连着哪些 AI、开着哪些功能
+        self.download: dict | None = None  # 最近一个 download 事件：物体识别的模型下载到哪了；下完就没有了
         self.recent = Recent()
         self._proc = None
         self._want = False
         self._again_at = None  # 到这个时间重开一次；None = 不用重开
+        self._ran = False  # 按了开始以后，有没有真的看起来过：看起来过又停了，才自动重开；一开始就起不来的，报错让人看
+        self._on_at = None  # 这一次从什么时候开始看的
+        self._heard = 0.0  # 上一次收到它的消息
+        self._fails = 0  # 连着意外停下几次
+        self._retry_at = None  # 意外停下后，到这个时间再开
         self._closing = False
         self._jobs: collections.deque = collections.deque()  # 要在进程停着时做的事：(函数, 放结果的 dict, 做完的 Event)
         self._tail: collections.deque = collections.deque(maxlen=20)  # 普通提示的最后几行，出错时给人看
@@ -266,6 +300,7 @@ class Engine:
         self._set(STARTING)
         with self._cond:
             self._want = True
+            self._ran, self._fails, self._retry_at = False, 0, None
             self._cond.notify()
 
     def stop(self) -> None:
@@ -306,21 +341,46 @@ class Engine:
             self.status, self.error = status, error
             self.on_change()
 
+    def _died(self, error: str) -> None:
+        """看屏幕的进程意外停下了：记一笔，过一会儿自动重开。越停越频繁就等得越久，但不放弃。"""
+        lines = list(self._tail)
+        crash_note(lines or [error])
+        if not self._ran:  # 从来没成功过：多半是设置或安装有问题，重开也没用
+            with self._cond:
+                self._want = False
+            self._set(ERROR, error)
+            return
+        if self._on_at is not None and time.monotonic() - self._on_at >= STEADY_S:
+            self._fails = 0
+        self._retry_at = time.monotonic() + RETRY_WAITS[min(self._fails, len(RETRY_WAITS) - 1)]
+        self._fails += 1
+        self.stats, self.ai = {}, None
+        self._set(STARTING, error)
+
     def _loop(self) -> None:
+        looked = time.monotonic()
         while True:
             with self._cond:
                 self._cond.wait(0.2)
+                now = time.monotonic()
+                if now - looked > 5:  # 电脑刚睡醒，或者刚才在忙别的：重新开始等它的消息
+                    self._heard = now
+                looked = now
                 want, closing = self._want, self._closing
                 again = want and self._again_at is not None and time.monotonic() >= self._again_at
                 if again:
-                    self._again_at = None
+                    self._again_at = self._retry_at = None
                 job, out, done = self._jobs.popleft() if self._jobs else (None, None, None)
+            if self._proc is not None and self.status == ON and now - self._heard > SILENT_S:  # 平时每 10 秒就有一条
+                self._tail.append(tr("Glance 卡住了，没有反应", "Glance froze"))
+                self._proc.kill()
+                self._proc.wait()
             if self._proc is not None and self._proc.poll() is not None:  # 自己退出了
                 self._reader.join(2)
                 self._proc = None
-                with self._cond:
-                    self._want = want = False
-                self._set(ERROR, "\n".join(list(self._tail)[-3:]) or tr("Glance 已意外停止", "Glance stopped by itself"))
+                self.waiting = ""
+                self._died("\n".join(list(self._tail)[-3:]) or tr("Glance 已意外停止", "Glance stopped by itself"))
+                want = self._want
             if self._proc is not None and (again or job or not want):
                 self._set(STARTING if want else STOPPING)
                 self._halt()
@@ -332,15 +392,18 @@ class Engine:
                 done.set()
             if self._proc is None and not want and self.status != ERROR:
                 self._set(OFF)
-            if self._proc is None and want:
+            if self._proc is None and want and (self._retry_at is None or now >= self._retry_at):
+                self._retry_at = None
                 self._launch()
             if closing:
                 return
 
     def _launch(self) -> None:
-        self.stats, self.ai = {}, None
+        self.stats, self.ai, self.download = {}, None, None
+        self.waiting = ""
         self._tail.clear()
-        self._set(STARTING)
+        self._on_at = None
+        self._set(STARTING, self.error if self._fails else "")
         try:
             self._proc = subprocess.Popen(
                 self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -365,7 +428,8 @@ class Engine:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        self.stats, self.ai = {}, None
+        self.stats, self.ai, self.download = {}, None, None
+        self.waiting = ""
 
     def _read(self, proc) -> None:
         for line in proc.stdout:
@@ -380,12 +444,20 @@ class Engine:
                 continue
             if proc is not self._proc:  # 正在停，剩下的不要了
                 continue
+            self._heard = time.monotonic()
             if event.get("type") == "stats":
                 self.stats = event
             elif event.get("type") == "features":
                 self.ai = event
+            elif event.get("type") == "download":
+                self.download = event if event.get("state") != "done" else None
             elif event.get("type") == "lifecycle":
-                if event.get("state") == "start":
+                if event.get("state") == "waiting":  # 状态还是「正在启动」：照样能暂停、能改选别的屏幕
+                    self.waiting = event.get("detail", "")
+                    self.on_change()
+                elif event.get("state") == "start":
+                    self.waiting = ""
+                    self._ran, self._on_at = True, self._heard
                     self._set(ON)
             else:
                 self.recent.feed(event)
@@ -424,9 +496,9 @@ class Api:
     def state(self) -> dict:
         """首页和高级设置页要的全部东西。配置文件写坏了时 status 是 error。"""
         engine = self._engine
-        out = {"lang": i18n.lang, "status": engine.status, "error": engine.error, "recent": list(engine.recent.lines),
+        out = {"lang": i18n.lang, "status": engine.status, "error": engine.error, "waiting": engine.waiting, "recent": list(engine.recent.lines),
                "usage": None, "features": {}, "mode": DENY, "apps": [], "monitor": 0, "full": False, "first": False,
-               "auto": True, "ai": (engine.ai or {}).get("ai") or [], "ai_on": (engine.ai or {}).get("on") or [], "version": __version__, "update": self._updater.state(), "settings": None}
+               "auto": True, "ai": (engine.ai or {}).get("ai") or [], "ai_on": (engine.ai or {}).get("on") or [], "version": __version__, "update": self._updater.state(), "settings": None, "download": engine.download}
         if engine.stats:
             s = engine.stats
             out["usage"] = {"word": load_word(s), "cpu": s.get("cpu"), "gpu": s.get("gpu"), "mem_mb": _tree_mb() or s.get("mem_mb"), "total_mb": _total_mb()}
@@ -458,6 +530,17 @@ class Api:
         if name not in (*FEATURES, PUSH, SECOND):
             raise ValueError(name)
         return self._edit(lambda c: set_feature(c, name, bool(on)))
+
+    def download_size(self, name: str) -> dict:
+        """打开这个功能前问：要下载多少 MB。"""
+        names = [name]
+        if name == "objects" and feature_on(selection.read_config(self._path), SECOND):  # 「物体复核」早就开着，跟着物体识别一起开始用
+            names.append(SECOND)
+        return download_size(names)
+
+    def retry_download(self) -> dict:
+        self._engine.restart()
+        return self.state()
 
     def set_auto(self, on: bool) -> dict:
         return self._edit(lambda c: c.update(ai_auto=bool(on)))
@@ -506,7 +589,7 @@ class Api:
         return out
 
     def clear_records(self) -> dict:
-        """「清空记录」：删掉全部日志和长期记忆，不能恢复。确认在网页里做。AI 碰不到这里。"""
+        """「清空记录」：删掉全部日志、长期记忆和 AI 交代盯着的事，不能恢复。确认在网页里做。AI 碰不到这里。"""
         def job():
             self._engine.recent = Recent()  # 首页上那几句也不留
             return logstore.clear(selection.read_config(self._path), LOG_DIR)
@@ -556,6 +639,16 @@ class Api:
             cards.append({"app": app, "name": self._names.get(app) or app, "seen": seen, "sub": picker.card_text(app, apps.get(app, []), False), "img": self._thumbs.get(app, "")})
         return {"cards": cards, "monitors": len(monitors(0)[1])}
 
+
+    # ---- 「连接 AI」页 ----
+
+    def connection(self) -> dict:
+        """ChatGPT、Antigravity 连上没有，和给其他助手复制的内容。"""
+        return connect.state(LOG_DIR)
+
+    def connect_app(self, name: str, on: bool) -> dict:
+        connect.set_app(name, bool(on), LOG_DIR)
+        return self.connection()
 
     # ---- 「标签」页 ----
 
@@ -747,7 +840,7 @@ def eye_icon(status: str, size: int = 64):
     return img.resize((size, size), Image.LANCZOS)
 
 
-def status_line(status: str, full: bool) -> str:
+def status_line(status: str, full: bool, error: str = "") -> str:
     if status == OFF:
         return tr("已暂停", "Paused")
     if status == ERROR:
@@ -755,7 +848,7 @@ def status_line(status: str, full: bool) -> str:
     if status == STOPPING:
         return tr("正在停止", "Stopping")
     if status == STARTING:
-        return tr("正在启动", "Starting")
+        return tr("正在恢复", "Recovering") if error else tr("正在启动", "Starting")
     return tr("正在观察 · 满载档", "Watching · full power") if full else tr("正在观察 · 日常档", "Watching · everyday")
 
 
@@ -792,6 +885,28 @@ class _OnlyOne:
         threading.Thread(target=wait, name="gui-show", daemon=True).start()
 
 
+WEBVIEW2_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"  # 和安装程序里的是同一个
+
+
+def has_webview2() -> bool:
+    """电脑上有没有 WebView2（显示网页的系统组件）。没有时 pywebview 会悄悄改用老 IE 的引擎，界面在里面是坏的。"""
+    try:
+        from webview.platforms import winforms
+
+        return bool(winforms.is_chromium)
+    except (ImportError, AttributeError):  # 问不出来：照常打开，真有问题 pywebview 自己会报
+        return True
+
+
+def ask_for_webview2() -> None:
+    """说清楚少了什么，问要不要打开微软的下载页。"""
+    text = tr("Glance 的窗口需要微软的 WebView2，这台电脑上没有（多见于 Windows 10）。\n\n要打开微软的下载页吗？装好后再打开 Glance。",
+              "The Glance window needs Microsoft WebView2, which is missing on this PC (mostly on Windows 10).\n\n"
+              "Open Microsoft's download page? Start Glance again after installing it.")
+    if ctypes.windll.user32.MessageBoxW(None, text, picker.TITLE, 0x24) == 6:  # 0x24 = 问号图标，「是」和「否」；6 = 点了「是」
+        os.startfile(WEBVIEW2_URL)
+
+
 def run(hidden: bool = False) -> None:
     import pystray
     import webview
@@ -800,6 +915,8 @@ def run(hidden: bool = False) -> None:
     if not one.first:
         one.call_other()
         return
+    if not has_webview2():
+        return ask_for_webview2()
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Glance.Gui")  # 任务栏上不和别的 Python 程序合在一起
     state = {"quit": False, "told": False, "again": False, "offered": ""}
     engine = Engine(child_command())
@@ -852,9 +969,12 @@ def run(hidden: bool = False) -> None:
     def running() -> bool:
         return engine.status in (ON, STARTING)
 
+    def line() -> str:
+        return tr("正在等显示器接回来", "Waiting for the monitor") if engine.waiting else status_line(engine.status, full(), engine.error)
+
     Item = pystray.MenuItem
     tray = pystray.Icon("glance", eye_icon(OFF), picker.TITLE, pystray.Menu(
-        Item(lambda i: status_line(engine.status, full()), None, enabled=False),
+        Item(lambda i: line(), None, enabled=False),
         pystray.Menu.SEPARATOR,
         Item(lambda i: tr("暂停", "Pause") if running() else tr("开始", "Start watching"), lambda: api.toggle()),
         Item(lambda i: tr("满载档", "Full power"), lambda: api.set_full(not full()), checked=lambda i: full()),
@@ -865,7 +985,7 @@ def run(hidden: bool = False) -> None:
 
     def changed():
         tray.icon = eye_icon(engine.status)
-        tray.title = f"Glance · {status_line(engine.status, full())}"
+        tray.title = f"Glance · {line()}"
         tray.update_menu()
 
     window.events.closing += closing

@@ -101,6 +101,7 @@ class TextEvent(Event):
     delay: float | None = None  # 从截到这个地方的新画面，到报出这行字，过了几秒（v0.6.5）
     secret: ClassVar[bool] = False  # 完整模式：这行是验证码、卡号这些，只有数字也要报。只在程序里用，不写进事件
     cut: ClassVar[tuple] = (False, False)  # 左边、右边是不是被变化区域切断了。也只在程序里用
+    paint: ClassVar[tuple | None] = None  # 当时的像素，见 repeats.Painted。也只在程序里用
 
 
 @dataclass(kw_only=True)
@@ -282,15 +283,17 @@ class MotionEvent(Event):
 
 @dataclass(kw_only=True)
 class TrendEvent(Event):
-    """同一个地方的数字或进度条一直在升、在降，或者掉得很快（v0.7，见 trend.py）。"""
+    """同一个地方的数字或进度条一直在升、在降，或者掉得很快（v0.7，见 trend.py）；一小块只变了颜色（v1.0，见 colors.py）。"""
 
     type: ClassVar[str] = "trend"
-    default_source: ClassVar[str] = "core:ocr-trend"  # 进度条是 "core:bars"
-    what: str  # number / bar
-    change: str  # rise / fall / drop（掉得很快）
-    start: float  # 从多少；进度条是填满的百分比
-    end: float  # 到多少（发事件时）
-    seconds: float  # 用了几秒
+    default_source: ClassVar[str] = "core:ocr-trend"  # 进度条是 "core:bars"，变色是 "core:colors"
+    what: str  # number / bar / color
+    change: str  # rise / fall / drop（掉得很快）/ color（变色）
+    start: float | None = None  # 从多少；进度条是填满的百分比；变色没有
+    end: float | None = None  # 到多少（发事件时）
+    seconds: float | None = None  # 用了几秒；变色没有
+    from_color: str | None = None  # 变色：原来的颜色，如 "green"（colors.NAMES）
+    to_color: str | None = None
     label: str | None = None  # 数字同一行或紧挨着的字，如 "km/h"；没有就不输出
     bbox: list[int]
     screen: int
@@ -314,10 +317,13 @@ class FocusEvent(Event):
     title: str | None = None  # 配置关掉标题、或者是被屏蔽的软件时为 None（不输出）
     screen: int
     retitled: bool | None = None  # v0.5：True = 没换窗口，只是标题变了（如存盘后变成 hello.txt）；换窗口时不输出
+    moved: bool | None = None  # True = 没换窗口，只是它被拖到了另一块屏幕（screen 是新的那块）；换窗口时不输出
     closed: str | None = None  # v0.5：上一个前台窗口关掉了（不在窗口列表里了），如 "notepad.exe — hello.txt - 记事本"；没关时不输出
     text: str | None = None  # 不填自动生成，如「切换到 chrome.exe：标题」
 
     def describe(self) -> str:
+        if self.moved:
+            return tr("{app} 移到屏幕{n}", "{app} moved to screen {n}", app=self.app, n=self.screen)
         if self.retitled:
             return tr("{app} 的窗口标题变成：{title}", "Window title of {app} is now: {title}", app=self.app, title=self.title or "")
         if self.title:
@@ -352,7 +358,7 @@ class LifecycleEvent(Event):
     """启动、停止、插件被禁用等。"""
 
     type: ClassVar[str] = "lifecycle"
-    state: str  # "start" / "stop" / "plugin_disabled" / "model_budget_reached"
+    state: str  # "start" / "waiting"（选好的显示器没接上，先不看）/ "stop" / "plugin_disabled" / "model_budget_reached" / "recovered"
     detail: str = ""
     # 只有 start 带：每块屏幕的 {"screen", "left", "top", "width", "height", "scale"}
     screens: list[dict] | None = None
@@ -384,6 +390,7 @@ class StatsEvent(Event):
     replaced_regions: int | None = None  # 还没识别、同一个地方就有了新画面，被换掉的区域数（同上）
     uia_ms: float | None = None  # 平均每次 UIA 读窗口用了多少毫秒（没开 UIA 时没有这个字段）
     uia_limits: int | None = None  # UIA 读的时候碰到上限（控件太多、太深、太慢）的次数（同上）
+    slower: int | None = None  # 电脑忙，现在放慢到几分之一（2 / 4，见 pace.py）；没放慢时没有这个字段
     # 下面这些由 perf.Meter 量（只有 Windows 上有）
     threads: dict | None = None  # 每组线程的 CPU 占用，占整台电脑的百分比；库自己开的线程写线程名或 dll 名
     mem_mb: int | None = None  # 内存
