@@ -112,7 +112,8 @@ class Background:
         self.checked: list[tuple[float, str, list[int], bool]] = []  # 最近复查过的 (时间, 名字, 框, 留不留)
         self.lock = threading.Lock()  # 和 objects.Detector.lock 一样
 
-    def look(self, bgr: np.ndarray) -> list[dict]:
+    def look(self, bgr: np.ndarray, masks: bool = False) -> list[dict]:
+        """masks：每一片多带 "mask"，是哪些小格（算远近用，见 space.py）。"""
         rgb = cv2.cvtColor(cv2.resize(bgr, (SIZE, SIZE), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB).astype(np.float32) / 255
         with self.lock:
             scores = self.session.run(None, {"pixel_values": ((rgb - MEAN) / STD).transpose(2, 0, 1)[None]})[0][0]
@@ -129,4 +130,4 @@ class Background:
                 for (o, _), s in zip(ask, like):
                     known[o["name"]] = bool(s[self.names.index(o["name"])] >= s[len(self.names):].max() - MARGIN)
                     self.checked.append((now, o["name"], o["bbox"], known[o["name"]]))
-        return [o for o, _ in found if known[o["name"]]]
+        return [{**o, "mask": mask} if masks else o for o, mask in found if known[o["name"]]]

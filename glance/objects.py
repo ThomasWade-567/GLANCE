@@ -977,12 +977,13 @@ class ObjectsPlugin:
             self.failed = str(e)
             self.ctx.log.warning(tr("物体插件：认不了背景，只认东西：%s", "Objects plugin: can't recognize backgrounds, objects only: %s"), e)
 
-    def _look_background(self, img: np.ndarray, objects: list[dict]) -> list[dict]:
+    def _look_background(self, img: np.ndarray, objects: list[dict], masks: bool = False) -> list[dict]:
         """这张图里的背景；检测器已经认出同名的（比如花）就不重复说。"""
         if self.background is None:
             return []
         names, out = {o["name"] for o in objects}, []
-        for b in self.background.look(img) + (self.pictures.look(img) if self.pictures is not None else []):
+        found = self.background.look(img, masks=True) if masks else self.background.look(img)  # 算远近时不认「整张图是什么」：一整张图没有一个远近
+        for b in found + (self.pictures.look(img) if self.pictures is not None and not masks else []):
             if b["name"] not in names and (not self.classes or b["name"] in self.classes):
                 names.add(b["name"])
                 out.append(b)
@@ -1111,7 +1112,7 @@ class ObjectsPlugin:
             found = self.namer.name(img, found, self.min_score, self.name_score)
         return self.second.filter(img, found, crop) if self.second is not None and found else found
 
-    def look_at(self, img: np.ndarray) -> tuple[list[dict], str]:
+    def look_at(self, img: np.ndarray, masks: bool = False, background: bool = True) -> tuple[list[dict], str]:
         """MCP 的 look_at 用：单独认一次这张裁图，不影响平时的跟踪和事件。返回 (找到的东西, 没去认的原因)，bbox 是裁图里的像素。"""
         with self._lock:
             app = self.app.lower()
@@ -1125,7 +1126,7 @@ class ObjectsPlugin:
         found = detect_tiled(detector, img, tiles, self._look_score() if namer is not None else self.min_score, self.classes, people)
         if namer is not None:
             found = namer.name(img, found, self.min_score, self.name_score)
-        return found[:MAX_OBJECTS] + self._look_background(img, found), ""
+        return found[:MAX_OBJECTS] + (self._look_background(img, found, masks) if background else []), ""
 
     def _pan(self, gray: np.ndarray) -> tuple[tuple[float, float], bool]:
         """(画面整体平移了多少, 是不是镜头在动但不是简单的平移)。看得勤时，镜头慢慢转，每次只差一两个像素、看不出来，所以和一张旧一点的比，攒够了再扣。"""

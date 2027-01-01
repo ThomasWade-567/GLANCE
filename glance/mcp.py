@@ -25,6 +25,7 @@
 - wait_for：等到屏幕上出现某段字 / 某类事件 / 任何变化（可以再等画面停稳），最多等 timeout_s 秒。
   助手点了按钮以后不用反复截图，Glance 一看到就回答。打开 builtin:mcp 后主程序会生成 frame_change 事件
 
+- depth：3D 画面里哪样东西近、哪样远、谁在谁前面（见 space.py），助手问一次看一次；
 - look_at：助手指定屏幕上一块，从原图裁出来（小的放大），连图带 builtin:objects 在里面认出的东西一起返回；
   seconds_ago 看几秒以前的
 - look_back：最近几秒（最多 30）的画面排成一张图，看刚才发生了什么
@@ -64,6 +65,7 @@ from pathlib import Path
 import numpy as np
 
 from . import __version__
+from .events import region_of
 from .follow import MINUTES as FOLLOW_MINUTES, MINUTES_MAX as FOLLOW_MINUTES_MAX, FollowLoop
 from .i18n import tr
 from .mask import HIDDEN
@@ -89,7 +91,7 @@ CHANNEL = "notifications/claude/channel"
 PUSH_POLL_S = 25.0  # glance mcp 每次最多等这么久的新推送
 PUSH_RETRY_S = 5.0  # Glance 没开时隔多久再试
 WATCH = ("lifecycle", "focus", "window", "text", "uia", "icon", "rule", "label", "object", "motion", "trend", "scene", "model", "digest", "frame_change")
-LIVE_TOOLS = {"screen_now", "read_screen", "ask", "verify", "look_at", "look_back", "wait_for"}  # 要看现在的画面才答得出的
+LIVE_TOOLS = {"screen_now", "read_screen", "ask", "verify", "look_at", "look_back", "wait_for", "depth", "around"}  # 要看现在的画面才答得出的
 NO_MONITOR = ("GLANCE is paused and sees nothing right now: the monitor the user chose is not connected. It goes on by itself when that monitor is "
               "plugged in again. It does not look at the other monitors, because the user didn't choose them; the user can choose another one in the GLANCE window.")
 LOCKED = ("GLANCE sees nothing right now: the PC is locked, or a Windows permission prompt (UAC) is open. What it read before is not what is on the "
@@ -113,6 +115,7 @@ BACK_SECONDS = 10.0  # look_back 默认看最近这么多秒
 BACK_SHOTS = 6  # look_back 一次最多给这么多张
 BACK_SHEET = 1536  # 几张排成的一张图宽这么多像素
 BACK_BAR = 26  # 每张上面写时间的一条有多高
+DEPTH_POINTS = 20  # depth 一次最多问这么多个点
 LOOK_SCALE = 4.0  # 最多放大这么多倍，再大也不会更清楚
 CHANGE_TYPES = {"text", "uia", "focus", "window", "icon", "rule", "label", "object", "motion", "trend", "scene", "follow", "frame_change"}  # 「任何变化」
 
@@ -205,6 +208,39 @@ TOOLS = [
          "y": {"type": "number", "description": "Center of the area, virtual-desktop pixels"},
          "width": {"type": "number", "description": f"Width of the area in screen pixels, default {LOOK_W}"},
          "height": {"type": "number", "description": f"Height of the area in screen pixels, default {LOOK_H}"}}}},
+    {"name": "depth",
+     "description": "Which things in a 3D picture (a photo, video, single-player game or 3D program) are nearer to the viewer and which are "
+                    "farther, and what stands in front of what, as text. Nearness goes from 0 (farthest in this picture) to 100 (nearest); it is an "
+                    "order, not meters, and can't be compared between two looks. Differences under 5 mean it can't tell; "
+                    "it then looks again at an enlarged part, and lists what that settled under \"closer look\". Only "
+                    "when called. Without x, y it looks at the foreground window; if that also shows menus, lists or several pictures, give the "
+                    "area of the ONE picture you mean (x, y = its CENTER). Names come from the local detector (needs builtin:objects on; it "
+                    "misses many things): for anything else, give its position in `points`. With `seconds` it watches that long first and also "
+                    "says which things come closer or move away from the viewer, judged by whether they grow or shrink in the picture; "
+                    "when the whole picture grows evenly it says that it was probably zoomed. Everything here is an estimate. Not for "
+                    "finding opponents in online matches.",
+     "inputSchema": {"type": "object", "properties": {
+         "x": {"type": "number", "description": "Center of the picture, virtual-desktop pixels"},
+         "y": {"type": "number", "description": "Center of the picture, virtual-desktop pixels"},
+         "width": {"type": "number", "description": "Width of the picture in screen pixels; needed with x, y"},
+         "height": {"type": "number", "description": "Height of the picture in screen pixels; needed with x, y"},
+         "seconds": {"type": "number", "description": "Watch this long (1 to 3) to tell what comes closer or moves away; default: one look, no watching"},
+         "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
+                    "description": f"Also tell how near these places are: [[x, y], ...], virtual-desktop pixels, at most {DEPTH_POINTS}"}}}},
+    {"name": "around",
+     "description": "Remember where things in a 3D scene are after they leave the picture (a single-player game, a 3D program, a video in which the "
+                    "camera walks or turns). The first call starts it and returns at once; later calls say in which direction each remembered thing "
+                    "is now, seen from where the viewer has moved to (\"chair: behind to the left (about 140° left)\"). It only knows what "
+                    "was recognized while it was running (needs builtin:objects on; that misses many things) and only where it was then: a thing that "
+                    "has moved since is not there any more. Never people or animals. Distances only compare things with each other (\"distance 2\" = twice as far as the nearest one), never meters; under 1.5 times may be a tie. It also gives a simple map: positions seen from above and which things are next to each other. A cut, a very fast turn or a dark or empty picture makes it forget everything, "
+                    "and it says so. Scrolling a page looks like turning, so use it only for 3D. Stops by itself "
+                    "5 minutes after the last call, or with stop=true. Not for online matches.",
+     "inputSchema": {"type": "object", "properties": {
+         "x": {"type": "number", "description": "Center of the picture, virtual-desktop pixels; default: the foreground window. Only for the first call; another area starts over"},
+         "y": {"type": "number", "description": "Center of the picture, virtual-desktop pixels"},
+         "width": {"type": "number", "description": "Width of the picture in screen pixels; needed with x, y"},
+         "height": {"type": "number", "description": "Height of the picture in screen pixels; needed with x, y"},
+         "stop": {"type": "boolean", "description": "Stop and forget everything"}}}},
     {"name": "watch",
      "description": "Keep an eye on something for minutes or hours and get told ONCE when it happens, e.g. \"tell me when the download is "
                     "done\". Returns at once; you don't have to stay in the call. Watches one area (x, y = its CENTER; best: small and exact) or all "
@@ -392,7 +428,7 @@ class McpPlugin:
     PLUGIN = {"name": "builtin:mcp", "events": list(WATCH)}
 
     def __init__(self, options: dict, log_dir: Path, ocr_factory=None, foreground_rect=None, ask=None,
-                 start_server: bool = True, objects=None, memory=None, features=None, locked=None):
+                 start_server: bool = True, objects=None, memory=None, features=None, depth=None, locked=None):
         self.log_dir = log_dir
         self.port = int(options.get("port", 0))
         self.api_file = log_dir / API_FILE
@@ -402,6 +438,8 @@ class McpPlugin:
         self._locked = locked or _locked
         self._objects = objects or (lambda: None)  # 返回正在运行的 builtin:objects，没开时是 None
         self._memory = memory or (lambda: None)  # 返回正在运行的 builtin:memory，没开时是 None
+        self.depth_model = depth  # space.DepthLoader；第一次用时才建
+        self.around = None  # around.AroundLoop；第一次用时才建
         self.features = features  # features.AutoFeatures；None = 不允许 AI 开关功能
         self._clients: dict[str, dict] = {}  # 连着的助手：编号 -> 名字、正在处理几个请求、上次说话的时间
         self._clients_lock = threading.Lock()
@@ -566,6 +604,8 @@ class McpPlugin:
                 self.check_clients()
             except Exception as e:
                 self.ctx.log.warning("features: %s", e)
+            if self.depth_model is not None:
+                self.depth_model.rest()
 
     # ---- AI 自动 ----
 
@@ -730,6 +770,8 @@ class McpPlugin:
 
     def shutdown(self) -> None:
         self._stop.set()
+        if self.around is not None:
+            self.around.stop()
         if self.follower is not None:
             self.follower.stop()
         with self._cond:
@@ -750,7 +792,7 @@ class McpPlugin:
         """_call 的结果，再遮一次最近认出来的验证码：有的事件是在认出来之前记下的。"""
         from .mask import hide_known
 
-        if name in LIVE_TOOLS and (blind := self._blind()):
+        if name in LIVE_TOOLS and not args.get("stop") and (blind := self._blind()):  # stop：around 随时可以停
             return blind
         out = self._call(name, args, client)
         if name in ("wait_for", "recent_events", "watch", "watches", "features") and (blind := self._blind()):  # wait_for：等到一半锁屏了
@@ -778,6 +820,15 @@ class McpPlugin:
                 raise ValueError("look_at needs x and y (the center of the area)")
             return self.look_at(float(args["x"]), float(args["y"]), float(args.get("width") or LOOK_W),
                                 float(args.get("height") or LOOK_H), float(args.get("seconds_ago") or 0))
+        if name == "depth":
+            area = self._area("depth", args)
+            points = args.get("points") or []
+            if not isinstance(points, list) or any(not isinstance(p, (list, tuple)) or len(p) != 2 for p in points):
+                raise ValueError("points must be [[x, y], ...]")
+            return self.depth(area, [(float(x), float(y)) for x, y in points[:DEPTH_POINTS]],
+                              float(args.get("seconds") or 0))
+        if name == "around":
+            return self.remember_around(self._area("around", args), bool(args.get("stop")))
         if name == "look_back":
             x, y = args.get("x"), args.get("y")
             if (x is None) != (y is None):
@@ -1257,7 +1308,137 @@ class McpPlugin:
             text += "objects: the detector recognized nothing (it knows only 80 everyday classes, so this doesn't mean nothing is there)"
         return {"text": text, "image": base64.b64encode(encode_jpeg(big, LOOK_SIDE)).decode("ascii")}
 
-    def _recognize(self, img, left: int, top: int, past: bool = False) -> tuple[list[dict], str]:
+    def depth(self, area: tuple[float, float, float, float] | None = None, points: list[tuple[float, float]] = (), seconds: float = 0) -> str:
+        """画面里（area：中心 x、y 和宽、高；不写 = 前台窗口）哪样东西近、哪样远。seconds：先看这么久，再说各自在靠近还是变远。"""
+        from . import space  # 会带进 cv2 等，glance mcp 那个小进程用不着
+
+        box = self._picture(area)
+        if box is None:
+            return "no frame yet (GLANCE is starting)"
+        self.depth_model = self.depth_model or space.DepthLoader(log=self.ctx.log.info)
+        model, why = self.depth_model.get()
+        if model is None:
+            return f"can't tell near from far: {why}"
+        img, when, grays, times = self._look_for(box, min(max(seconds, 1.0), space.WATCH_MAX) if seconds > 0 else 0)  # 加载模型可能等了一会儿，之后再取画面
+        if img is None:
+            return "nothing to see there: no frame yet, or the area is outside the screens"
+        left, top = (max(box[0], self._origin()[0]), max(box[1], self._origin()[1])) if self.screens else box[:2]
+        h, w = img.shape[:2]
+        near, flat = model.look(img)
+        found, why = self._recognize(img, left, top, masks=True)
+        found = [{**o, "bbox": [o["bbox"][0] - left, o["bbox"][1] - top, *o["bbox"][2:]]} for o in found]
+        if seconds > 0:
+            things, k = [o for o in found if not o.get("background")], grays[-1].shape[1] / w
+            zoom = space.zoomed(grays)
+            for o, change in zip(things, space.growth(grays, times, [[v * k for v in o["bbox"]] for o in things])):
+                o["change"] = space.coming(change) if zoom is None else "closer or farther: can't tell"
+        placed = space.place(near, found, w, h)
+
+        def name(o: dict) -> str:
+            x, y, bw, bh = o["bbox"]
+            return object_text({**o, "bbox": [x + left, y + top, bw, bh]})
+
+        def spot(o: dict) -> str:
+            return f"point ({o['point'][0] + left:g},{o['point'][1] + top:g})" if "point" in o else name(o)
+
+        def where(o: dict) -> str:
+            x, y, bw, bh = o["bbox"]
+            return f"{name(o)}, {region_of(x + bw // 2, y + bh // 2, w, h).replace('_', '-')} of the picture" + (f", {o['change']}" if "change" in o else "")
+
+        out = [f"[{clock(when)}] picture {w}x{h} at ({left},{top}). Nearness 0 = farthest, 100 = nearest in this picture (estimate; an order, "
+               f"not meters; under {space.GAP} apart = can't tell)"]
+        if flat:
+            out.append("this looks flat (a page, a menu, a wall): there is probably no near and far here, don't rely on the numbers")
+        if seconds > 0 and zoom is not None:
+            out.append(f"the whole picture {'grew' if zoom > 1 else 'shrank'} evenly ({zoom:.2f}x): probably zoomed, or the viewer moved straight "
+                       f"{'towards' if zoom > 1 else 'away from'} something flat; this says nothing about single things")
+        if why:
+            out.append(f"things: not checked ({why})")
+        elif not placed:
+            out.append("things: the detector recognized nothing; use points")
+        for o in placed:
+            out.append(f"{o['near']}: {where(o)}" if isinstance(o["near"], int) else f"{o['near'][0]} to {o['near'][1]}: {where(o)} (area)")
+        out += [f"in front: {name(a)} is in front of {name(b)}" for a, b in space.in_front(placed)]
+        spots = [{"point": (x - left, y - top)} for x, y in points if left <= x < left + w and top <= y < top + h]
+        for o in spots:
+            o["near"] = space.near_of(near, o, w, h)
+            out.append(f"{spot(o)}: {o['near']}")
+        out += [f"point ({x:g},{y:g}): outside the picture" for x, y in points if not (left <= x < left + w and top <= y < top + h)]
+        if not flat:
+            closer = space.closer_look(model, img, [o for o in placed if isinstance(o["near"], int)] + spots)
+            out += [f"closer look: {spot(a)} is nearer than {spot(b)}" for a, b in closer[:space.MAX_CLOSER]]
+        out.append("by part of the picture (3 rows, left / middle / right): " + "; ".join(" / ".join(map(str, row)) for row in space.grid(near)))
+        return "\n".join(out)
+
+    @staticmethod
+    def _area(tool: str, args: dict) -> tuple[float, float, float, float] | None:
+        """参数里的地方：中心 x、y 和宽、高；一个都没写是 None。"""
+        given = [args.get(k) for k in ("x", "y", "width", "height")]
+        if any(v is not None for v in given) and any(v is None for v in given):
+            raise ValueError(f"{tool} needs all of x, y, width and height, or none of them")
+        return None if given[0] is None else tuple(float(v) for v in given)
+
+    def _picture(self, area: tuple[float, float, float, float] | None) -> list[int] | None:
+        """area 指的地方，不写 = 前台窗口：[左, 上, 宽, 高]。还没有画面时是 None。"""
+        if area is not None:
+            x, y, width, height = area
+            w, h = max(round(width), LOOK_MIN), max(round(height), LOOK_MIN)
+            return [round(x - w / 2), round(y - h / 2), w, h]
+        if (rect := self.foreground_rect()) is not None:
+            return [rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]]
+        s = next((s for s in self.screens if s["screen"] == (self.focus or {}).get("screen")), None) or (self.screens or [None])[0]
+        return None if s is None else [s["left"], s["top"], s["width"], s["height"]]
+
+    def remember_around(self, area: tuple[float, float, float, float] | None = None, stop: bool = False) -> str:
+        """开始记住周围的东西，或者说它们现在在哪边（area 和 depth 一样；换了地方就从头来）。"""
+        from .around import AroundLoop
+
+        if stop:
+            return "stopped, everything is forgotten" if self.around is not None and self.around.stop() else "it was not running"
+        if self.around is None:
+            self.around = AroundLoop(self.ctx, self.foreground_rect, lambda *a: self._recognize(*a, background=False), self._movers)  # 天空、地面这些它不记，不用白认
+        running = self.around.box
+        if running is not None and (area is None or self._picture(area) == running):
+            return "\n".join(self.around.report())
+        if getattr(self._objects(), "detector", None) is None:
+            return ("not started: this needs object recognition, which is off or still loading. Turn it on with the features tool "
+                    "(objects: true), wait some seconds and try again")
+        box = self._picture(area)
+        if box is None:
+            return "no frame yet (GLANCE is starting)"
+        self.around.start(box)
+        return (f"started: remembering what is in the picture {box[2]}x{box[3]} at ({box[0]},{box[1]}). Call again after the view has moved. "
+                "It works best when the view walks and turns smoothly")
+
+    def _movers(self, img) -> list[list[int]]:
+        """画面里会自己动的东西（人、动物）的框。只给 around 盖住用，不报给 AI。"""
+        from .around import MASK_SCORE, MOVERS
+        from .objects import detect_tiled
+
+        plugin = self._objects()
+        if plugin is None or plugin.detector is None:
+            return []
+        return [o["bbox"] for o in detect_tiled(plugin.detector, img, 1, MASK_SCORE, MOVERS, True)]
+
+    def _look_for(self, box: list[int], seconds: float):
+        """看 seconds 秒（0 = 只取一张）：(最后一张, 它的时间, 一路上的灰度小图, 各自的时间)。画面没变的不重复留。"""
+        from .space import WATCH_FPS, small
+
+        grays, times, end = [], [], time.monotonic() + seconds
+        while True:
+            img, when = self.ctx.grab(bbox=box), self.ctx.now()
+            if img is None or not seconds:
+                return img, when, [], []
+            gray, last = small(img), time.monotonic() >= end
+            if grays and gray.shape != grays[-1].shape:  # 窗口或屏幕变了大小：从头来
+                grays, times = [], []
+            if last or not grays or not np.array_equal(gray, grays[-1]):
+                grays.append(gray)
+                times.append(time.monotonic())
+            if last or self._stop.wait(1 / WATCH_FPS):
+                return img, when, grays, times
+
+    def _recognize(self, img, left: int, top: int, past: bool = False, masks: bool = False, background: bool = True) -> tuple[list[dict], str]:
         """用 builtin:objects 认一次裁图。返回 (东西（虚拟桌面坐标）, 没去认的原因)。认的时候出错不影响返回图。"""
         from .objects import whole_window
 
@@ -1265,7 +1446,7 @@ class McpPlugin:
         if plugin is None:
             return [], "builtin:objects is off"
         try:
-            found, why = plugin.look_at(img)
+            found, why = plugin.look_at(img, **({"masks": True} if masks else {}), **({} if background else {"background": False}))
         except Exception as e:
             self.ctx.log.warning("look_at: %s", e)
             return [], f"the detector failed: {e}"
