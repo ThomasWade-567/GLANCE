@@ -1008,6 +1008,7 @@ def test_background_recheck_drops_what_looks_like_something_else(tmp_path, monke
     img = np.random.default_rng(0).integers(0, 256, (120, 160, 3)).astype(np.uint8)
     assert [o["name"] for o in b.look(img)] == ["sky"]
     assert [o["name"] for o in b.look(img)] == ["sky"] and asked == [2]  # 同一块地方刚查过，不再问
+    assert "mask" not in b.look(img)[0] and b.look(img, masks=True)[0]["mask"].any()
     grid = np.zeros((40, 40), bool)
     grid[:20] = True
     part = background.only(np.full((120, 160, 3), 9, np.uint8), [0, 30, 160, 60], grid)  # 框的上半是这一块，下半不是

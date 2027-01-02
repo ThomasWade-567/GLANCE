@@ -122,9 +122,10 @@ def test_an_old_picture_is_not_given_as_the_present_while_the_pc_is_locked():
     locked = [True]
     m._locked = lambda: locked[0]
     for name, args in (("screen_now", {}), ("read_screen", {}), ("ask", {"question": "?"}), ("verify", {"text": "a"}), ("look_at", {"x": 1, "y": 1}),
-                       ("look_back", {}), ("wait_for", {"text": "a", "timeout_s": 5})):
+                       ("look_back", {}), ("wait_for", {"text": "a", "timeout_s": 5}), ("depth", {}), ("around", {})):
         assert m.call(name, args) == mcp.LOCKED
     assert ocr.calls == 0 and ctx.grabs == []
+    assert m.call("around", {"stop": True}) == "it was not running"
     assert m.call("recent_events", {}).startswith(mcp.LOCKED + "\n")
     locked[0] = False
     assert mcp.LOCKED not in m.call("screen_now", {}) and mcp.LOCKED not in m.call("recent_events", {})
@@ -312,7 +313,7 @@ def test_http_api_and_stdio_server():
             assert replies[0]["error"]["code"] == -32601  # 新客户端据此退回 initialize
             assert replies[1]["result"]["protocolVersion"] == "2025-11-25"
             assert replies[1]["result"]["capabilities"]["experimental"] == {"claude/channel": {}}
-            assert [t["name"] for t in replies[2]["result"]["tools"]] == ["screen_now", "read_screen", "recent_events", "ask", "wait_for", "verify", "look_at", "look_back", "watch", "watches", "follow", "search_history", "features"]
+            assert [t["name"] for t in replies[2]["result"]["tools"]] == ["screen_now", "read_screen", "recent_events", "ask", "wait_for", "verify", "look_at", "look_back", "depth", "around", "watch", "watches", "follow", "search_history", "features"]
             assert replies[3]["result"] == {"content": [{"type": "text", "text": "model guess (may be wrong; check facts with read_screen): 在看记事本"}], "isError": False}
             assert replies[4]["error"]["code"] == -32602
             assert replies[5]["error"]["code"] == -32700
